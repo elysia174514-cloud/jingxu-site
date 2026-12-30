@@ -23,6 +23,8 @@ h1{font-weight:700;font-size:clamp(32px,5.5vw,52px);line-height:1.25;margin:16px
 /* 中间操作台 */
 .console{background:var(--white);border:1px solid var(--line);border-radius:26px;padding:26px;max-width:880px;margin:34px auto 0;text-align:left;box-shadow:0 18px 44px rgba(46,127,184,.12)}
 .console label{font-size:13px;color:var(--muted);display:block;margin:0 0 8px;font-weight:700}
+input[type=text]{width:100%;background:#f7fcff;border:1px solid var(--line);border-radius:14px;color:var(--ink);padding:14px;font:inherit;margin-bottom:16px}
+.flow{display:flex;flex-wrap:wrap;gap:6px;margin:18px 0 4px}.flow span{flex:1;min-width:92px;text-align:center;font-size:12.5px;color:var(--muted);background:#f7fcff;border:1px solid var(--line);border-radius:999px;padding:7px 4px}.flow span.done{background:var(--glacier-deep);color:#fff;border-color:var(--glacier-deep)}.flow span.now{background:var(--ice2);color:var(--glacier-deep);border-color:var(--glacier);font-weight:700}
 textarea{width:100%;min-height:84px;background:#f7fcff;border:1px solid var(--line);border-radius:14px;color:var(--ink);padding:14px;font:inherit;resize:vertical}
 textarea:focus,input:focus{outline:2px solid var(--ice2);border-color:var(--glacier)}
 .upload{margin-top:16px;border:1.5px dashed var(--glacier);background:var(--ice);border-radius:14px;padding:18px;text-align:center;color:var(--glacier-deep);cursor:pointer}
@@ -68,6 +70,8 @@ footer{border-top:1px solid var(--line);padding:32px 0;color:var(--muted);font-s
 
   <!-- 中间：操作台 -->
   <div class="console" id="console">
+    <label for="projectName">项目名称 · 方便以后查找</label>
+    <input type="text" id="projectName" placeholder="例如：新建奶白外套日语项目">
     <label for="idea">一句话创作 · 描述你的产品和想要的效果</label>
     <textarea id="idea" placeholder="例如：奶白毛绒连帽外套，男模上身，日语口播，15秒"></textarea>
 
@@ -81,9 +85,12 @@ footer{border-top:1px solid var(--line);padding:32px 0;color:var(--muted);font-s
     <div class="templates" id="templateGrid">
       <div class="tpl" data-template="女装 · 上身展示"><b>女装</b><span>上身展示 · 转身 · 面料特写</span></div>
       <div class="tpl" data-template="男装 · 上身展示"><b>男装</b><span>正面站定 · 侧身 · 细节特写</span></div>
-      <div class="tpl" data-template="美妆个护 · 半脸对比"><b>美妆个护</b><span>半脸对比 · 轻扫分层</span></div>
+      <div class="tpl" data-template="美妆 · 半脸对比"><b>美妆</b><span>半脸对比 · 轻扫分层</span></div>
       <div class="tpl" data-template="家居厨房 · 场景演示"><b>家居厨房</b><span>痛点开场 · 实际使用</span></div>
       <div class="tpl" data-template="数码小物 · 功能演示"><b>数码小物</b><span>外观特写 · 功能演示</span></div>
+      <div class="tpl" data-template="食品 · 试吃演示"><b>食品</b><span>开封 · 试吃反应 · 特写</span></div>
+      <div class="tpl" data-template="母婴 · 场景演示"><b>母婴</b><span>使用场景 · 安全细节</span></div>
+      <div class="tpl" data-template="运动户外 · 实测展示"><b>运动户外</b><span>实测动作 · 功能特写</span></div>
       <div class="tpl" data-template="通用带货 · 参考复刻"><b>通用带货</b><span>按参考视频复刻动作节奏</span></div>
     </div>
 
@@ -98,6 +105,9 @@ footer{border-top:1px solid var(--line);padding:32px 0;color:var(--muted);font-s
       <button class="btn" id="startBtn">开始做</button>
     </div>
 
+    <div class="flow" id="flowBar" aria-label="项目流程状态">
+      <span data-step="0">上传素材</span><span data-step="1">分析</span><span data-step="2">分镜图</span><span data-step="3">素材成品</span><span data-step="4">自动剪辑</span><span data-step="5">交付自检</span><span data-step="6">交付完成</span>
+    </div>
     <div class="demo-note">演示版：在线下单和支付还没接通。点「开始做」只在本页生成需求摘要，不会提交、不会收费。正式下单请把摘要和素材发给镜序客服确认。</div>
     <div id="summary"></div>
     <div class="row"><button class="btn ghost" id="copySummary" style="display:none">复制摘要</button></div>
@@ -108,21 +118,24 @@ footer{border-top:1px solid var(--line);padding:32px 0;color:var(--muted);font-s
     <h2>成片案例库</h2>
     <p class="sub">真实做过的品类和结构。看中哪种，操作台里选对应模板即可。</p>
     <div class="grid">
-      <div class="case"><div class="cover">美妆</div><h3>干粉修容 · 半脸对比</h3><p>轻扫分层上妆，半脸对比停留，看清差别再收尾。</p><div class="meta">美妆个护 · 越南语口播</div></div>
-      <div class="case"><div class="cover">男装</div><h3>针织衫 · 上身展示</h3><p>上身、转身、面料特写，版型一眼看清。</p><div class="meta">男装 · 日语字幕</div></div>
-      <div class="case"><div class="cover">工厂</div><h3>厨房工厂 · 场景介绍</h3><p>工厂场景走动介绍，产品和实力一起展示。</p><div class="meta">家居厨房 · 英文口播</div></div>
-      <div class="case"><div class="cover">外套</div><h3>毛绒连帽外套 · 日语男装</h3><p>敞开露毛绒内里、拉链展示版型、侧身转身，TK日本区结构。</p><div class="meta">男装 · 日语口播 · 15秒</div></div>
+      <div class="case"><div class="cover">美妆</div><h3>项目：VN5086 干粉修容</h3><p><b>半脸对比</b></p><p>轻扫分层上妆，半脸对比停留，看清差别再收尾。</p><div class="meta">美妆 · 越南语口播</div></div>
+      <div class="case"><div class="cover">男装</div><h3>项目：JX-JP-KNIT-122 针织衫</h3><p><b>上身展示</b></p><p>上身、转身、面料特写，版型一眼看清。</p><div class="meta">男装 · 日语字幕</div></div>
+      <div class="case"><div class="cover">工厂</div><h3>项目：Kitchen-01 厨房工厂</h3><p><b>场景介绍</b></p><p>工厂场景走动介绍，产品和实力一起展示。</p><div class="meta">家居厨房 · 英文口播</div></div>
+      <div class="case"><div class="cover">外套</div><h3>项目：日语男装毛绒外套</h3><p><b>TK日本区结构</b></p><p>敞开露毛绒内里、拉链展示版型、侧身转身，TK日本区结构。</p><div class="meta">男装 · 日语口播 · 15秒</div></div>
     </div>
   </section>
 
   <section id="how">
     <h2>流程</h2>
-    <p class="sub">四步，每一步你都知道进行到哪。</p>
+    <p class="sub">新建项目后按这条线走，每一步你都知道进行到哪。</p>
     <div class="steps">
-      <div class="step"><b>1 · 上传素材</b><p>产品图、参考视频、模特图，写清真实卖点。</p></div>
-      <div class="step"><b>2 · 确认分镜</b><p>我们拆镜头、写文案和配音稿，你逐镜确认，可单镜修改。</p></div>
-      <div class="step"><b>3 · 生成剪辑</b><p>生成、剪辑、配音、字幕，一条或多条按数量排版。</p></div>
-      <div class="step"><b>4 · 验收下载</b><p>看成片，通过后下载；不满意的镜头单独重做。</p></div>
+      <div class="step"><b>1 · 上传素材</b><p>在画布上传产品图、参考视频、模特图，写清真实卖点。</p></div>
+      <div class="step"><b>2 · 分析</b><p>拆参考动作、节奏和卖点，定文案与配音稿。</p></div>
+      <div class="step"><b>3 · 分镜图</b><p>逐镜确认画面，可只改某一镜。</p></div>
+      <div class="step"><b>4 · 素材成品</b><p>生成各镜素材，检查产品和人物一致性。</p></div>
+      <div class="step"><b>5 · 自动剪辑</b><p>剪辑、配音、字幕合成成片。</p></div>
+      <div class="step"><b>6 · 交付自检</b><p>查时长、字幕、声音、画面偏差，不过关退回单镜重做。</p></div>
+      <div class="step"><b>7 · 交付完成</b><p>你验收通过后下载成片。</p></div>
     </div>
   </section>
 </main>
@@ -149,7 +162,9 @@ document.getElementById("files").addEventListener("change",function(){
 });
 document.getElementById("startBtn").addEventListener("click",function(){
   var idea=document.getElementById("idea").value.trim();
-  var text="【镜序需求摘要 · 演示】\n模板："+state.template+"\n时长："+state.seconds+"秒\n需求描述："+(idea||"未填")+"\n素材文件："+(state.files.length?state.files.join("、"):"随消息发送产品图/参考视频/模特图");
+  var project=document.getElementById("projectName").value.trim()||"未命名项目";
+  document.querySelectorAll("#flowBar span").forEach(function(el,i){el.className=i===0?"done":(i===1?"now":"")});
+  var text="【镜序需求摘要 · 演示】\n项目名称："+project+"\n当前状态：上传素材完成，等待分析（演示版未真正提交）\n模板："+state.template+"\n时长："+state.seconds+"秒\n需求描述："+(idea||"未填")+"\n素材文件："+(state.files.length?state.files.join("、"):"随消息发送产品图/参考视频/模特图");
   var box=document.getElementById("summary");box.textContent=text;box.style.display="block";
   document.getElementById("copySummary").style.display="inline-block";
 });
