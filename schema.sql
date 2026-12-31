@@ -10,6 +10,10 @@ CREATE TABLE IF NOT EXISTS jobs(
 CREATE TABLE IF NOT EXISTS rate(ip TEXT, hour TEXT, n INTEGER, PRIMARY KEY(ip,hour));
 CREATE TABLE IF NOT EXISTS worker_heartbeat(id INTEGER PRIMARY KEY, worker_id TEXT, seen_at TEXT,
   capacity INTEGER, busy INTEGER, storage_ok INTEGER, storage_checked_at TEXT);
+-- 一次性配对：key_hmac=HMAC-SHA256(pepper=WORKER_KEY Secret, 连接器钥匙)，明文不落库。
+-- pairing_until 由管理员经 D1 控制台开窗（未来2分钟），配对成功原子清窗，单次消费。
+CREATE TABLE IF NOT EXISTS worker_auth(id INTEGER PRIMARY KEY, key_hmac TEXT, paired_at TEXT, pairing_until TEXT);
+INSERT OR IGNORE INTO worker_auth(id) VALUES(1);
 -- 已有库升级（部署时逐条跑，已存在报错忽略）：
 -- ALTER TABLE jobs ADD COLUMN aspect TEXT;
 -- ALTER TABLE jobs ADD COLUMN result_size INTEGER;
