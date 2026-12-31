@@ -12,7 +12,10 @@ async function sha(s) {
   return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 const rand = n => [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, '0')).join('');
-const pub = j => ({ id: j.id, name: j.name, status: j.status, stage: j.stage, durationSec: j.duration_sec, aspect: j.aspect || '9:16', language: j.language, template: j.template, createdAt: j.created_at, updatedAt: j.updated_at, error: j.error, hasResult: !!j.result_key, resultSize: j.result_size || null });
+const pub = j => ({ id: j.id, name: j.name, status: j.status, stage: j.stage, durationSec: j.duration_sec, aspect: j.aspect || '9:16', language: j.language, template: j.template, createdAt: j.created_at, updatedAt: j.updated_at, error: j.error, hasResult: !!j.result_key, resultSize: j.result_size || null,
+  claimGeneration: j.claim_generation || 0, providerJobId: j.provider_job_id || null, inputHash: j.input_hash || null, outputHash: j.output_hash || null,
+  qc: j.qc ? JSON.parse(j.qc) : null, existingResult: !!j.existing_result, externalSubmittedAt: j.external_submitted_at || null,
+  reconciliation: j.status === 'reconciliation', reconciliationReason: j.reconciliation_reason || null });
 const b64buf = s => { try { return Uint8Array.from(atob(s), c => c.charCodeAt(0)); } catch { return new Uint8Array(0); } };
 
 // ---- 存储适配：KV（getWithMetadata）与 R2（head）自动识别 ----
@@ -62,6 +65,57 @@ function validateResult(buf, wantSec) {
   return null;
 }
 
+function mp4Tracks(buf) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const tracks = new Set();
+  const walk = (start, end, depth) => {
+    if (depth > 6) return;
+    for (let p = start; p + 8 <= end;) {
+      let size = dv.getUint32(p); const t = String.fromCharCode(...buf.slice(p + 4, p + 8));
+      let head = 8;
+      if (size === 1) { size = Number(dv.getBigUint64(p + 8)); head = 16; }
+      if (size === 0) size = end - p;
+      if (size < head || p + size > end + 8) return;
+      const boxEnd = Math.min(p + size, end);
+      if (t === 'hdlr' && p + head + 12 <= boxEnd) tracks.add(String.fromCharCode(...buf.slice(p + head + 8, p + head + 12)));
+      if (['moov', 'trak', 'mdia', 'minf', 'stbl'].includes(t)) walk(p + head, boxEnd, depth + 1);
+      p += size;
+    }
+  };
+  walk(0, buf.length, 0);
+  return tracks;
+}
+async function shaBuf(buf) {
+  const h = await crypto.subtle.digest('SHA-256', buf);
+  return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+const HEX64 = /^[a-f0-9]{64}$/;
+// 回传核对：provider 回执 + 输入/输出摘要 + 实际时长/动态画面/音轨，缺一不可（422）。
+async function validateComplete(b, buf, wantSec) {
+  const bad = validateResult(buf, wantSec);
+  if (bad) return bad;
+  const providerJobId = String(b.providerJobId || b.provider_job_id || '').trim();
+  if (!providerJobId || providerJobId.length > 200) return '缺 provider_job_id';
+  const receipt = b.providerReceipt ?? b.receipt;
+  const receiptOk = (typeof receipt === 'string' && receipt.trim().length > 0)
+    || (receipt && typeof receipt === 'object' && Object.keys(receipt).length > 0);
+  if (!receiptOk) return '缺 provider receipt';
+  if (!HEX64.test(String(b.inputHash || ''))) return '缺输入摘要 inputHash(sha256)';
+  if (!HEX64.test(String(b.outputHash || ''))) return '缺输出摘要 outputHash(sha256)';
+  if (String(b.outputHash) !== await shaBuf(buf)) return 'outputHash 与成片实际摘要不符';
+  const qc = b.qc;
+  if (!qc || typeof qc !== 'object') return '缺质检结果 qc';
+  const actualDur = mp4Duration(buf);
+  if (!(+qc.durationSec > 0) || Math.abs(+qc.durationSec - actualDur) > 0.6) return 'qc.durationSec 与成片实际时长不符';
+  if (qc.dynamicPicture !== true) return 'qc.dynamicPicture 未通过（动态画面）';
+  if (qc.audioTrack !== true) return 'qc.audioTrack 未通过（音轨）';
+  const tracks = mp4Tracks(buf);
+  if (!tracks.has('vide')) return '成片无视频轨';
+  if (!tracks.has('soun')) return '成片无音轨';
+  if (b.existing !== undefined && typeof b.existing !== 'boolean') return 'existing 必须是布尔值';
+  return null;
+}
+
 // ---- Range 播放/下载分离 ----
 function serveVideo(buf, req, id, download) {
   const total = buf.length;
@@ -107,14 +161,31 @@ export async function onRequest({ request, env, params }) {
   }
 
   if (p === '/jobs' && request.method === 'POST') {
+    const b = await request.json().catch(() => null);
+    if (!b || !Array.isArray(b.files) || !b.files.length) return json({ error: '先上传素材' }, 400);
+    // client_request_id 幂等：同一请求刷新/重试返回原订单（轮换 token，旧 token 作废），不重复建单、不重复存素材。
+    const clientRequestId = b.clientRequestId || b.client_request_id || null;
+    if (clientRequestId !== null && !/^[A-Za-z0-9_-]{16,128}$/.test(String(clientRequestId))) return json({ error: 'client_request_id 格式不对' }, 400);
+    const dedupeReply = async existing => {
+      const tok = rand(24);
+      await db.prepare('UPDATE jobs SET token_hash=?,updated_at=? WHERE id=?').bind(await sha(tok), now, existing.id).run();
+      const fresh = await db.prepare('SELECT * FROM jobs WHERE id=?').bind(existing.id).first();
+      return json({ ...pub(fresh), token: tok, deduplicated: true }, 200);
+    };
+    if (clientRequestId) {
+      const existing = await db.prepare('SELECT * FROM jobs WHERE client_request_id=?').bind(String(clientRequestId)).first().catch(() => null);
+      if (existing) return dedupeReply(existing);
+    }
+    // 执行器离线不接新单（幂等重试上面已放行返回原单）。
+    let hbRow = null;
+    try { hbRow = await db.prepare('SELECT seen_at FROM worker_heartbeat WHERE id=1').first(); } catch { hbRow = null; }
+    const hbAge = hbRow ? Date.now() - Date.parse(hbRow.seen_at) : Infinity;
+    if (!(hbAge <= HEARTBEAT_ONLINE_MS)) return json({ error: '生成服务离线，暂时不能提交新单', ready: false }, 503);
     const ip = request.headers.get('cf-connecting-ip') || 'unknown';
     const hour = now.slice(0, 13);
     const c = await db.prepare('SELECT n FROM rate WHERE ip=? AND hour=?').bind(ip, hour).first();
     if (c && c.n >= 10) return json({ error: '太频繁，稍后再试' }, 429);
     await db.prepare('INSERT INTO rate(ip,hour,n) VALUES(?,?,1) ON CONFLICT(ip,hour) DO UPDATE SET n=n+1').bind(ip, hour).run();
-
-    const b = await request.json().catch(() => null);
-    if (!b || !Array.isArray(b.files) || !b.files.length) return json({ error: '先上传素材' }, 400);
     if (b.files.length > 12) return json({ error: '最多12个文件' }, 400);
     if (b.files.some(f => f.role) && !['reference', 'product', 'model'].every(r => b.files.filter(f => f.role === r).length === 1)) return json({ error: '需参考视频、商品白底图、模特图各一份' }, 400);
     const id = 'JX-' + rand(6).toUpperCase(), tok = rand(24);
@@ -128,11 +199,21 @@ export async function onRequest({ request, env, params }) {
       await storePut(env, key, buf, f.mime);
       saved.push({ role: ['reference', 'product', 'model'].includes(f.role) ? f.role : '', name: String(f.name || key).slice(0, 120), mime: f.mime, size: buf.length, path: key });
     }
-    await db.prepare(`INSERT INTO jobs(id,token_hash,name,brief,template,duration_sec,language,aspect,status,stage,files,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,'queued','queued',?,?,?)`)
-      .bind(id, await sha(tok), String(b.name || '未命名项目').slice(0, 60), String(b.brief || '').slice(0, 1000),
-        String(b.template || '').slice(0, 60), [5, 10, 15, 20, 25, 30].includes(+b.durationSec) ? +b.durationSec : 15,
-        String(b.language || '中文').slice(0, 20), ['9:16', '16:9', '1:1'].includes(b.aspect) ? b.aspect : '9:16', JSON.stringify(saved), now, now).run();
+    try {
+      await db.prepare(`INSERT INTO jobs(id,token_hash,name,brief,template,duration_sec,language,aspect,status,stage,files,created_at,updated_at,client_request_id,claim_generation,existing_result)
+        VALUES(?,?,?,?,?,?,?,?,'queued','queued',?,?,?,?,0,0)`)
+        .bind(id, await sha(tok), String(b.name || '未命名项目').slice(0, 60), String(b.brief || '').slice(0, 1000),
+          String(b.template || '').slice(0, 60), [5, 10, 15, 20, 25, 30].includes(+b.durationSec) ? +b.durationSec : 15,
+          String(b.language || '中文').slice(0, 20), ['9:16', '16:9', '1:1'].includes(b.aspect) ? b.aspect : '9:16', JSON.stringify(saved), now, now,
+          clientRequestId ? String(clientRequestId) : null).run();
+    } catch (e) {
+      // 并发同 client_request_id 撞唯一约束：清掉刚存的素材，返回原订单。
+      if (clientRequestId) {
+        const existing = await db.prepare('SELECT * FROM jobs WHERE client_request_id=?').bind(String(clientRequestId)).first().catch(() => null);
+        if (existing) { for (const f of saved) await storeDel(env, f.path); return dedupeReply(existing); }
+      }
+      throw e;
+    }
     const j = await db.prepare('SELECT * FROM jobs WHERE id=?').bind(id).first();
     return json({ ...pub(j), token: tok }, 201);
   }
@@ -159,17 +240,23 @@ export async function onRequest({ request, env, params }) {
     if (p === '/worker/heartbeat' && request.method === 'POST') {
       const b = await request.json().catch(() => ({}));
       await touchHeartbeat(b.workerId);
-      // 顺带回收租约过期且未完成的任务，防执行端崩了任务永久卡死
-      const r = await db.prepare(`UPDATE jobs SET status='queued',stage='queued',claimed_by=NULL,lease_until=NULL,updated_at=?
-        WHERE status IN (${ACTIVE.map(() => '?').join(',')}) AND lease_until IS NOT NULL AND lease_until < ?`)
+      // 租约过期回收：已标记外部已提交（回执未知）→ reconciliation，不自动重派防重复生成；
+      // 未提交外部的才重排队。防执行端崩了任务永久卡死。
+      const rec = await db.prepare(`UPDATE jobs SET status='reconciliation',stage='reconciliation',lease_until=NULL,
+          reconciliation_reason=COALESCE(reconciliation_reason,'外部已提交但回执未知，租约过期'),updated_at=?
+        WHERE status IN (${ACTIVE.map(() => '?').join(',')}) AND lease_until IS NOT NULL AND lease_until < ? AND external_submitted_at IS NOT NULL`)
         .bind(now, ...ACTIVE, now).run().catch(() => null);
-      return json({ ok: true, requeued: r?.meta?.changes || 0 });
+      const r = await db.prepare(`UPDATE jobs SET status='queued',stage='queued',claimed_by=NULL,lease_until=NULL,updated_at=?
+        WHERE status IN (${ACTIVE.map(() => '?').join(',')}) AND lease_until IS NOT NULL AND lease_until < ? AND external_submitted_at IS NULL`)
+        .bind(now, ...ACTIVE, now).run().catch(() => null);
+      return json({ ok: true, requeued: r?.meta?.changes || 0, reconciliation: rec?.meta?.changes || 0 });
     }
 
     // 原子领取：条件 UPDATE 抢占，changes=1 才算领到，杜绝双执行端重复生成烧额度。
     async function tryClaim(jobId, workerId) {
       const lease = new Date(Date.now() + LEASE_MS).toISOString();
-      const r = await db.prepare(`UPDATE jobs SET status='analyzing',stage='analyzing',claimed_by=?,lease_until=?,updated_at=?
+      const r = await db.prepare(`UPDATE jobs SET status='analyzing',stage='analyzing',claimed_by=?,lease_until=?,updated_at=?,
+          claim_generation=COALESCE(claim_generation,0)+1
         WHERE id=? AND status='queued'`).bind(workerId, lease, now, jobId).run();
       return (r?.meta?.changes || 0) === 1;
     }
@@ -179,14 +266,14 @@ export async function onRequest({ request, env, params }) {
       await touchHeartbeat(workerId);
       if (url.searchParams.get('claim') !== '1') {
         const j = await db.prepare("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at LIMIT 1").first();
-        return json({ job: j ? { ...j, token_hash: undefined, files: JSON.parse(j.files) } : null });
+        return json({ job: j ? { ...j, token_hash: undefined, claimGeneration: j.claim_generation || 0, files: JSON.parse(j.files) } : null });
       }
       for (let i = 0; i < 5; i++) {
         const cand = await db.prepare("SELECT id FROM jobs WHERE status='queued' ORDER BY created_at LIMIT 1").first();
         if (!cand) return json({ job: null });
         if (await tryClaim(cand.id, workerId)) {
           const j = await db.prepare('SELECT * FROM jobs WHERE id=?').bind(cand.id).first();
-          return json({ job: { ...j, token_hash: undefined, files: JSON.parse(j.files) } });
+          return json({ job: { ...j, token_hash: undefined, claimGeneration: j.claim_generation || 0, files: JSON.parse(j.files) } });
         } // 被别人抢了，换下一单
       }
       return json({ job: null });
@@ -203,7 +290,7 @@ export async function onRequest({ request, env, params }) {
       return new Response(buf, { headers: { 'Content-Type': f.mime, 'Content-Length': String(buf.length) } });
     }
 
-    const w = p.match(/^\/worker\/([^/]+)\/(claim|status|complete|fail)$/);
+    const w = p.match(/^\/worker\/([^/]+)\/(claim|status|complete|fail|external-submitted|reconciliation)$/);
     if (!w || request.method !== 'POST') return json({ error: 'not found' }, 404);
     const j = await db.prepare('SELECT * FROM jobs WHERE id=?').bind(w[1]).first();
     if (!j) return json({ error: '任务不存在' }, 404);
@@ -215,28 +302,51 @@ export async function onRequest({ request, env, params }) {
     if (w[2] === 'claim') {
       if (!(await tryClaim(j.id, workerId))) return json({ error: '已被领取' }, 409);
     } else {
-      if (!ACTIVE.includes(j.status)) return json({ error: `任务状态${j.status}不可操作（需先领取且未完成）` }, 409);
+      // complete/fail 可从 reconciliation 收尾（回执核对清楚后）；其余操作须在 ACTIVE。
+      const allowed = ['complete', 'fail'].includes(w[2]) ? [...ACTIVE, 'reconciliation'] : ACTIVE;
+      if (!allowed.includes(j.status)) return json({ error: `任务状态${j.status}不可操作（需先领取且未完成）` }, 409);
       if (j.claimed_by && j.claimed_by !== workerId) return json({ error: '任务已被其他执行端领取' }, 409);
+      // claim generation 租约绑定：必须带当前 generation，旧代/缺失一律 409，防旧执行端误操作新领取。
+      const gen = b.generation ?? b.claimGeneration;
+      if (!Number.isInteger(gen) || gen !== (j.claim_generation || 0)) return json({ error: 'claim generation 不匹配（旧租约或缺失）' }, 409);
+      if (w[2] === 'external-submitted' || w[2] === 'reconciliation') {
+        const toRec = w[2] === 'reconciliation';
+        const r = await db.prepare(`UPDATE jobs SET external_submitted_at=COALESCE(external_submitted_at,?),
+            provider_job_id=COALESCE(?,provider_job_id), provider_receipt=COALESCE(?,provider_receipt),
+            status=?,stage=?,reconciliation_reason=?,lease_until=?,updated_at=?
+          WHERE id=? AND claim_generation=? AND status IN (${ACTIVE.map(() => '?').join(',')})`)
+          .bind(now, b.providerJobId ? String(b.providerJobId).slice(0, 200) : null,
+            b.providerReceipt ? JSON.stringify(b.providerReceipt).slice(0, 4000) : null,
+            toRec ? 'reconciliation' : j.status, toRec ? 'reconciliation' : j.stage,
+            toRec ? String(b.reason || '外部已提交但回执未知').slice(0, 300) : j.reconciliation_reason,
+            toRec ? null : lease, now, j.id, gen, ...ACTIVE).run();
+        if ((r?.meta?.changes || 0) !== 1) return json({ error: '状态已变更' }, 409);
+      } else
       if (w[2] === 'status') {
         if (!ACTIVE.includes(b.stage)) return json({ error: 'stage不对（done/failed走complete/fail）' }, 400);
         const r = await db.prepare(`UPDATE jobs SET status=?,stage=?,handover=COALESCE(?,handover),lease_until=?,updated_at=?
-          WHERE id=? AND status IN (${ACTIVE.map(() => '?').join(',')})`)
-          .bind(b.stage, b.stage, b.handover ? JSON.stringify(b.handover) : null, lease, now, j.id, ...ACTIVE).run();
+          WHERE id=? AND claim_generation=? AND status IN (${ACTIVE.map(() => '?').join(',')})`)
+          .bind(b.stage, b.stage, b.handover ? JSON.stringify(b.handover) : null, lease, now, j.id, gen, ...ACTIVE).run();
         if ((r?.meta?.changes || 0) !== 1) return json({ error: '状态已变更' }, 409);
       } else if (w[2] === 'complete') {
         const buf = b64buf(b.dataBase64 || '');
-        const bad = validateResult(buf, j.duration_sec);
+        const bad = await validateComplete(b, buf, j.duration_sec);
         if (bad) return json({ error: bad }, 422);
         const key = `results/${j.id}.mp4`;
         await storePut(env, key, buf, 'video/mp4');
-        const r = await db.prepare(`UPDATE jobs SET status='done',stage='done',result_key=?,result_size=?,error=NULL,lease_until=NULL,updated_at=?
-          WHERE id=? AND status IN (${ACTIVE.map(() => '?').join(',')})`)
-          .bind(key, buf.length, now, j.id, ...ACTIVE).run();
+        const r = await db.prepare(`UPDATE jobs SET status='done',stage='done',result_key=?,result_size=?,error=NULL,lease_until=NULL,updated_at=?,
+            provider_job_id=?,provider_receipt=?,input_hash=?,output_hash=?,qc=?,existing_result=?
+          WHERE id=? AND claim_generation=? AND status IN (${[...ACTIVE, 'reconciliation'].map(() => '?').join(',')})`)
+          .bind(key, buf.length, now,
+            String(b.providerJobId || b.provider_job_id).trim().slice(0, 200),
+            JSON.stringify(b.providerReceipt ?? b.receipt).slice(0, 4000),
+            String(b.inputHash), String(b.outputHash), JSON.stringify(b.qc), b.existing === true ? 1 : 0,
+            j.id, gen, ...ACTIVE, 'reconciliation').run();
         if ((r?.meta?.changes || 0) !== 1) { await storeDel(env, key); return json({ error: '状态已变更，成片未生效' }, 409); }
       } else { // fail
         const r = await db.prepare(`UPDATE jobs SET status='failed',stage='failed',error=?,lease_until=NULL,updated_at=?
-          WHERE id=? AND status IN (${ACTIVE.map(() => '?').join(',')})`)
-          .bind(String(b.error || '失败').slice(0, 300), now, j.id, ...ACTIVE).run();
+          WHERE id=? AND claim_generation=? AND status IN (${[...ACTIVE, 'reconciliation'].map(() => '?').join(',')})`)
+          .bind(String(b.error || '失败').slice(0, 300), now, j.id, gen, ...ACTIVE, 'reconciliation').run();
         if ((r?.meta?.changes || 0) !== 1) return json({ error: '状态已变更' }, 409);
       }
     }
