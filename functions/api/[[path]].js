@@ -5,6 +5,8 @@ const STAGES = ['queued', 'analyzing', 'storyboard', 'generating', 'editing', 'c
 const ACTIVE = ['analyzing', 'storyboard', 'generating', 'editing', 'checking'];
 const LEASE_MS = 10 * 60 * 1000;          // 领取租约：执行端靠 status/heartbeat 续租
 const HEARTBEAT_ONLINE_MS = 90 * 1000;    // 心跳 90 秒内算执行端在线
+const PROBE_INTERVAL_MS = 10 * 60 * 1000; // 存储真读写探针低频间隔：只在 worker 心跳时跑，ready 只读缓存
+const PROBE_STALE_MS = 15 * 60 * 1000;    // 探针结果超过此年龄视为未知（storage=false）
 const MAX_RESULT = 25 * 1024 * 1024;      // KV 单值上限 25MB
 const json = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { 'Content-Type': 'application/json' } });
 async function sha(s) {
@@ -61,7 +63,8 @@ function validateResult(buf, wantSec) {
   if (buf.length < 1024 || String.fromCharCode(...buf.slice(4, 8)) !== 'ftyp') return '成片不是有效MP4';
   const dur = mp4Duration(buf);
   if (!dur) return '成片时长无法校验（缺mvhd）';
-  if (Math.abs(dur - wantSec) > Math.max(1.5, wantSec * 0.1)) return `成片时长${dur.toFixed(1)}秒与所选${wantSec}秒不符`;
+  // 时长容差 max(0.5s, 2%)：正式目标是一帧误差，但生成端帧率/封装有抖动，暂用 0.5s，不假装已达一帧。
+  if (Math.abs(dur - wantSec) > Math.max(0.5, wantSec * 0.02)) return `成片时长${dur.toFixed(1)}秒与所选${wantSec}秒不符`;
   return null;
 }
 
@@ -106,7 +109,7 @@ async function validateComplete(b, buf, wantSec) {
   const qc = b.qc;
   if (!qc || typeof qc !== 'object') return '缺质检结果 qc';
   const actualDur = mp4Duration(buf);
-  if (!(+qc.durationSec > 0) || Math.abs(+qc.durationSec - actualDur) > 0.6) return 'qc.durationSec 与成片实际时长不符';
+  if (!(+qc.durationSec > 0) || Math.abs(+qc.durationSec - actualDur) > 0.5) return 'qc.durationSec 与成片实际时长不符';
   if (qc.dynamicPicture !== true) return 'qc.dynamicPicture 未通过（动态画面）';
   if (qc.audioTrack !== true) return 'qc.audioTrack 未通过（音轨）';
   const tracks = mp4Tracks(buf);
@@ -134,6 +137,30 @@ function serveVideo(buf, req, id, download) {
   return new Response(buf, { headers: { ...headers, 'Content-Length': String(total) } });
 }
 
+// 生成通道状态：capacity/busy 由 worker 心跳上报存心跳表；busy 以库中在途任务数为准
+// （complete/fail 后立即释放名额，不等下一次心跳），上报值保留在 reportedBusy 供核对。
+function channelOf(hb, activeCount) {
+  const ageSec = hb ? Math.round((Date.now() - Date.parse(hb.seen_at)) / 1000) : null;
+  const online = ageSec !== null && ageSec * 1000 <= HEARTBEAT_ONLINE_MS;
+  const probeAge = hb?.storage_checked_at ? Date.now() - Date.parse(hb.storage_checked_at) : Infinity;
+  const storage = !!hb?.storage_ok && probeAge <= PROBE_STALE_MS;
+  const capacity = Number.isInteger(hb?.capacity) && hb.capacity > 0 ? hb.capacity : 1;
+  const reportedBusy = Number.isInteger(hb?.busy) && hb.busy >= 0 ? hb.busy : null;
+  const busy = online ? Math.min(capacity, Math.max(0, activeCount || 0)) : 0;
+  const idleSlots = online ? Math.max(0, capacity - busy) : 0;
+  return { online, ageSec, storage, storageCheckedAt: hb?.storage_checked_at || null,
+    capacity, busy, reportedBusy, idleSlots, available: online && storage && idleSlots > 0 };
+}
+async function readChannel(db) {
+  let hb = null, activeCount = 0;
+  try { hb = await db.prepare('SELECT * FROM worker_heartbeat WHERE id=1').first(); } catch { hb = null; }
+  try {
+    const r = await db.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE status IN (${ACTIVE.map(() => '?').join(',')})`).bind(...ACTIVE).first();
+    activeCount = r?.n || 0;
+  } catch { activeCount = 0; }
+  return { hb, ...channelOf(hb, activeCount) };
+}
+
 export async function onRequest({ request, env, params }) {
   const p = '/' + (params.path || []).join('/');
   const url = new URL(request.url);
@@ -142,22 +169,16 @@ export async function onRequest({ request, env, params }) {
   if (p === '/health') return json({ ok: !!(env.DB && env.BUCKET && env.WORKER_KEY), db: !!env.DB, bucket: !!env.BUCKET, workerKey: !!env.WORKER_KEY });
   if (!env.DB || !env.BUCKET) return json({ error: '后台存储未绑定，请稍后再试' }, 503);
 
-  // 就绪检查：存储真读写 + 执行端心跳。ready=false 时前端提示排队/维护，不假装能出片。
+  // 就绪检查只读：查心跳表 + 缓存的存储探针结果，绝不在此写/删 KV
+  // （前端每 15 秒轮询，旧版每次真读写探针会耗尽免费 KV 每日写/删额度）。
+  // 存储真读写探针只在 worker 心跳时低频执行（10 分钟一次），结果存心跳表。
   if (p === '/ready') {
-    let storage = false;
-    try {
-      const probe = `__ready__/probe-${rand(4)}`;
-      await storePut(env, probe, new TextEncoder().encode('ok'), 'text/plain');
-      const v = await storeGet(env, probe);
-      storage = !!v && new TextDecoder().decode(v) === 'ok';
-      await storeDel(env, probe);
-    } catch { storage = false; }
-    let hb = null;
-    try { hb = await db.prepare('SELECT worker_id, seen_at FROM worker_heartbeat WHERE id=1').first(); } catch { hb = null; }
-    const ageSec = hb ? Math.round((Date.now() - Date.parse(hb.seen_at)) / 1000) : null;
-    const online = ageSec !== null && ageSec * 1000 <= HEARTBEAT_ONLINE_MS;
-    const ready = storage && online;
-    return json({ ready, db: true, storage, worker: { online, lastSeen: hb?.seen_at || null, ageSec } }, ready ? 200 : 503);
+    const ch = await readChannel(db);
+    const ready = ch.available;
+    return json({ ready, db: true, storage: ch.storage, storageCheckedAt: ch.storageCheckedAt,
+      worker: { online: ch.online, lastSeen: ch.hb?.seen_at || null, ageSec: ch.ageSec },
+      channel: { available: ch.available, capacity: ch.capacity, busy: ch.busy, reportedBusy: ch.reportedBusy, idleSlots: ch.idleSlots } },
+      ready ? 200 : 503);
   }
 
   if (p === '/jobs' && request.method === 'POST') {
@@ -176,11 +197,12 @@ export async function onRequest({ request, env, params }) {
       const existing = await db.prepare('SELECT * FROM jobs WHERE client_request_id=?').bind(String(clientRequestId)).first().catch(() => null);
       if (existing) return dedupeReply(existing);
     }
-    // 执行器离线不接新单（幂等重试上面已放行返回原单）。
-    let hbRow = null;
-    try { hbRow = await db.prepare('SELECT seen_at FROM worker_heartbeat WHERE id=1').first(); } catch { hbRow = null; }
-    const hbAge = hbRow ? Date.now() - Date.parse(hbRow.seen_at) : Infinity;
-    if (!(hbAge <= HEARTBEAT_ONLINE_MS)) return json({ error: '生成服务离线，暂时不能提交新单', ready: false }, 503);
+    // 执行器离线/存储探针未过/生成通道无空闲名额：一律拒新单 503（不排队收单让人干等；
+    // 幂等重试上面已放行返回原单）。
+    const ch = await readChannel(db);
+    if (!ch.available) return json({ error: !ch.online ? '生成服务离线，暂时不能提交新单'
+      : !ch.storage ? '生成服务存储异常，暂时不能提交新单' : '生成通道忙碌，暂时不能提交新单，请稍后再试',
+      ready: false, channel: { available: false, capacity: ch.capacity, busy: ch.busy, idleSlots: ch.idleSlots } }, 503);
     const ip = request.headers.get('cf-connecting-ip') || 'unknown';
     const hour = now.slice(0, 13);
     const c = await db.prepare('SELECT n FROM rate WHERE ip=? AND hour=?').bind(ip, hour).first();
@@ -233,13 +255,46 @@ export async function onRequest({ request, env, params }) {
   if (p.startsWith('/worker/')) {
     if (!env.WORKER_KEY || request.headers.get('x-worker-key') !== env.WORKER_KEY) return json({ error: 'unauthorized' }, 401);
 
-    const touchHeartbeat = workerId => db.prepare(
-      'INSERT INTO worker_heartbeat(id,worker_id,seen_at) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET worker_id=excluded.worker_id, seen_at=excluded.seen_at')
-      .bind(String(workerId || 'worker').slice(0, 60), now).run().catch(() => {});
+    // 心跳上报 capacity（总名额）/busy（在途数）；未上报时保留旧值（子命令心跳不覆盖常驻上报）。
+    const touchHeartbeat = async (workerId, report = {}) => {
+      const cap = Number.isInteger(report.capacity) && report.capacity > 0 ? Math.min(report.capacity, 100) : null;
+      const busy = Number.isInteger(report.busy) && report.busy >= 0 ? Math.min(report.busy, 100) : null;
+      try {
+        await db.prepare(`INSERT INTO worker_heartbeat(id,worker_id,seen_at,capacity,busy) VALUES(1,?,?,?,?)
+          ON CONFLICT(id) DO UPDATE SET worker_id=excluded.worker_id, seen_at=excluded.seen_at,
+          capacity=COALESCE(excluded.capacity, worker_heartbeat.capacity), busy=COALESCE(excluded.busy, worker_heartbeat.busy)`)
+          .bind(String(workerId || 'worker').slice(0, 60), now, cap, busy).run();
+      } catch { // 迁移未跑（无新列）时退回旧心跳，保证执行端不因部署顺序断线
+        await db.prepare('INSERT INTO worker_heartbeat(id,worker_id,seen_at) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET worker_id=excluded.worker_id, seen_at=excluded.seen_at')
+          .bind(String(workerId || 'worker').slice(0, 60), now).run().catch(() => {});
+      }
+    };
+    // 存储真读写探针：只在心跳时、距上次探针超过 10 分钟才跑；先条件更新抢占探针权防并发重复写 KV。
+    const probeStorageIfStale = async () => {
+      const cutoff = new Date(Date.now() - PROBE_INTERVAL_MS).toISOString();
+      let claimed = false;
+      try {
+        const r = await db.prepare('UPDATE worker_heartbeat SET storage_checked_at=? WHERE id=1 AND (storage_checked_at IS NULL OR storage_checked_at < ?)')
+          .bind(now, cutoff).run();
+        claimed = (r?.meta?.changes || 0) === 1;
+      } catch { return; } // 无探针列（迁移未跑）：不探针，ready storage=false 诚实拒单
+      if (!claimed) return;
+      let ok = false;
+      try {
+        const probe = '__ready__/probe';
+        await storePut(env, probe, new TextEncoder().encode('ok'), 'text/plain');
+        const v = await storeGet(env, probe);
+        ok = !!v && new TextDecoder().decode(v) === 'ok';
+        await storeDel(env, probe);
+      } catch { ok = false; }
+      await db.prepare('UPDATE worker_heartbeat SET storage_ok=?, storage_checked_at=? WHERE id=1')
+        .bind(ok ? 1 : 0, new Date().toISOString()).run().catch(() => {});
+    };
 
     if (p === '/worker/heartbeat' && request.method === 'POST') {
       const b = await request.json().catch(() => ({}));
-      await touchHeartbeat(b.workerId);
+      await touchHeartbeat(b.workerId, b);
+      await probeStorageIfStale();
       // 租约过期回收：已标记外部已提交（回执未知）→ reconciliation，不自动重派防重复生成；
       // 未提交外部的才重排队。防执行端崩了任务永久卡死。
       const rec = await db.prepare(`UPDATE jobs SET status='reconciliation',stage='reconciliation',lease_until=NULL,
