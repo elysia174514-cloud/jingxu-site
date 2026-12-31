@@ -1,5 +1,5 @@
 // Cloudflare Pages Functions 版（与本地 server.mjs 同 API）
-// 绑定：D1=DB，R2=BUCKET，环境变量 WORKER_KEY。选型理由见 部署说明.md
+// 绑定：D1=DB，Workers KV(jingxu-files)=BUCKET（免绑卡，单值上限25MB），环境变量 WORKER_KEY。选型理由见 部署说明.md
 const TYPES = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'video/mp4': '.mp4', 'video/quicktime': '.mov', 'video/webm': '.webm' };
 const STAGES = ['queued', 'analyzing', 'storyboard', 'generating', 'editing', 'checking', 'done', 'failed'];
 const json = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { 'Content-Type': 'application/json' } });
@@ -39,7 +39,7 @@ export async function onRequest({ request, env, params }) {
       const buf = b64buf(f.dataBase64 || '');
       if (!buf.length || buf.length > 15 * 1024 * 1024) return json({ error: '单个文件需在15MB内' }, 400);
       const key = `uploads/${id}/${i}${ext}`;
-      await env.BUCKET.put(key, buf, { httpMetadata: { contentType: f.mime } });
+      await env.BUCKET.put(key, buf);
       saved.push({ role: ['reference','product','model'].includes(f.role) ? f.role : '', name: String(f.name || key).slice(0, 120), mime: f.mime, size: buf.length, path: key });
     }
     await db.prepare(`INSERT INTO jobs(id,token_hash,name,brief,template,duration_sec,language,aspect,status,stage,files,created_at,updated_at)
@@ -57,9 +57,9 @@ export async function onRequest({ request, env, params }) {
     if (!j || (await sha(url.searchParams.get('token') || '')) !== j.token_hash) return json({ error: '任务不存在' }, 404);
     if (!m[2]) return json(pub(j));
     if (!j.result_key) return json({ error: '还没做好' }, 409);
-    const obj = await env.BUCKET.get(j.result_key);
+    const obj = await env.BUCKET.get(j.result_key, 'arrayBuffer');
     if (!obj) return json({ error: '成片丢失' }, 404);
-    return new Response(obj.body, { headers: { 'Content-Type': 'video/mp4', 'Content-Disposition': `attachment; filename="${j.id}.mp4"` } });
+    return new Response(obj, { headers: { 'Content-Type': 'video/mp4', 'Content-Disposition': `attachment; filename="${j.id}.mp4"` } });
   }
 
   // Muse 后台轮询（WORKER_KEY 只放 Cloudflare 环境变量，不进仓库）
@@ -75,9 +75,9 @@ export async function onRequest({ request, env, params }) {
       if (!j) return json({ error: '任务不存在' }, 404);
       const f = JSON.parse(j.files)[+wf[2]];
       if (!f) return json({ error: '文件不存在' }, 404);
-      const obj = await env.BUCKET.get(f.path);
+      const obj = await env.BUCKET.get(f.path, 'arrayBuffer');
       if (!obj) return json({ error: '文件丢失' }, 404);
-      return new Response(obj.body, { headers: { 'Content-Type': f.mime } });
+      return new Response(obj, { headers: { 'Content-Type': f.mime } });
     }
     const w = p.match(/^\/worker\/([^/]+)\/(claim|status|complete|fail)$/);
     if (!w || request.method !== 'POST') return json({ error: 'not found' }, 404);
@@ -95,7 +95,7 @@ export async function onRequest({ request, env, params }) {
       const buf = b64buf(b.dataBase64 || '');
       if (!buf.length) return json({ error: '缺成片文件' }, 400);
       const key = `results/${j.id}.mp4`;
-      await env.BUCKET.put(key, buf, { httpMetadata: { contentType: 'video/mp4' } });
+      await env.BUCKET.put(key, buf);
       await db.prepare("UPDATE jobs SET status='done',stage='done',result_key=?,error=NULL,updated_at=? WHERE id=?").bind(key, now, j.id).run();
     } else {
       await db.prepare("UPDATE jobs SET status='failed',stage='failed',error=?,updated_at=? WHERE id=?")
