@@ -14,6 +14,22 @@ async function sha(s) {
   return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 const rand = n => [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, '0')).join('');
+// 恒定时间比较：长度不同也走完整循环，不泄露前缀匹配程度。
+function timingSafeEqual(a, b) {
+  const ea = new TextEncoder().encode(String(a ?? '')), eb = new TextEncoder().encode(String(b ?? ''));
+  let diff = ea.length ^ eb.length;
+  const n = Math.max(ea.length, eb.length);
+  for (let i = 0; i < n; i++) diff |= (ea[i % Math.max(ea.length, 1)] || 0) ^ (eb[i % Math.max(eb.length, 1)] || 0);
+  return diff === 0 && ea.length > 0;
+}
+// 配对 HMAC：pepper=WORKER_KEY Secret（高熵、不可读回），msg=连接器钥匙。
+// D1 只存 HMAC，明文钥匙只出现在 TLS 请求头里，不落库不记日志。
+async function keyHmac(pepper, presented) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pepper),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(presented));
+  return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
 const pub = j => ({ id: j.id, name: j.name, status: j.status, stage: j.stage, durationSec: j.duration_sec, aspect: j.aspect || '9:16', language: j.language, template: j.template, createdAt: j.created_at, updatedAt: j.updated_at, error: j.error, hasResult: !!j.result_key, resultSize: j.result_size || null,
   claimGeneration: j.claim_generation || 0, providerJobId: j.provider_job_id || null, inputHash: j.input_hash || null, outputHash: j.output_hash || null,
   qc: j.qc ? JSON.parse(j.qc) : null, existingResult: !!j.existing_result, externalSubmittedAt: j.external_submitted_at || null,
@@ -251,9 +267,41 @@ export async function onRequest({ request, env, params }) {
     return serveVideo(buf, request, j.id, url.searchParams.get('download') === '1');
   }
 
-  // ---- 执行端（WORKER_KEY 只放 Cloudflare Secret，不进仓库）----
+  // ---- 执行端（WORKER_KEY 只放 Cloudflare Secret，不进仓库；兼任配对 HMAC 的 pepper，勿再改）----
   if (p.startsWith('/worker/')) {
-    if (!env.WORKER_KEY || request.headers.get('x-worker-key') !== env.WORKER_KEY) return json({ error: 'unauthorized' }, 401);
+    const presented = request.headers.get('x-worker-key') || '';
+
+    // 一次性配对：仅管理员经 D1 控制台开启的窗口（worker_auth.pairing_until > now）内接受，
+    // 原子写入 HMAC 并清窗口，单次消费；窗口外/过期/已消费一律 403。明文不落库。
+    if (p === '/worker/pair' && request.method === 'POST') {
+      if (!env.WORKER_KEY) return json({ error: 'pairing not ready' }, 503);
+      if (!presented || presented.length > 512) return json({ error: 'unauthorized' }, 401);
+      const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+      const hour = now.slice(0, 13);
+      const c = await db.prepare('SELECT n FROM rate WHERE ip=? AND hour=?').bind('pair:' + ip, hour).first().catch(() => null);
+      if (c && c.n >= 10) return json({ error: '太频繁，稍后再试' }, 429);
+      await db.prepare('INSERT INTO rate(ip,hour,n) VALUES(?,?,1) ON CONFLICT(ip,hour) DO UPDATE SET n=n+1')
+        .bind('pair:' + ip, hour).run().catch(() => {});
+      const hmac = await keyHmac(env.WORKER_KEY, presented);
+      let r;
+      try {
+        r = await db.prepare(`UPDATE worker_auth SET key_hmac=?, paired_at=?, pairing_until=NULL
+          WHERE id=1 AND pairing_until IS NOT NULL AND pairing_until > ?`).bind(hmac, now, now).run();
+      } catch { return json({ error: 'pairing not ready' }, 503); } // 表未迁移
+      if ((r?.meta?.changes || 0) !== 1) return json({ error: 'pairing window closed' }, 403);
+      return json({ ok: true, paired: true });
+    }
+
+    // 认证：旧 WORKER_KEY 直比 或 已配对 HMAC 任一通过（均恒定时间比较）。
+    let authed = !!env.WORKER_KEY && timingSafeEqual(presented, env.WORKER_KEY);
+    if (env.WORKER_KEY && presented && presented.length <= 512) {
+      const hmac = await keyHmac(env.WORKER_KEY, presented);
+      let stored = null;
+      try { stored = (await db.prepare('SELECT key_hmac FROM worker_auth WHERE id=1').first())?.key_hmac || null; } catch { stored = null; }
+      // 无配对记录也与全零摘要比对，保持路径一致；全零永不命中真实 HMAC。
+      if (timingSafeEqual(hmac, stored || '0'.repeat(64))) authed = true;
+    }
+    if (!authed) return json({ error: 'unauthorized' }, 401);
 
     // 心跳上报 capacity（总名额）/busy（在途数）；未上报时保留旧值（子命令心跳不覆盖常驻上报）。
     const touchHeartbeat = async (workerId, report = {}) => {
