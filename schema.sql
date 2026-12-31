@@ -2,7 +2,11 @@ CREATE TABLE IF NOT EXISTS jobs(
   id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, name TEXT, brief TEXT, template TEXT,
   duration_sec INTEGER, language TEXT, aspect TEXT, status TEXT, stage TEXT, files TEXT,
   handover TEXT, result_key TEXT, result_size INTEGER, error TEXT,
-  claimed_by TEXT, lease_until TEXT, created_at TEXT, updated_at TEXT);
+  claimed_by TEXT, lease_until TEXT, created_at TEXT, updated_at TEXT,
+  client_request_id TEXT UNIQUE, claim_generation INTEGER NOT NULL DEFAULT 0,
+  provider_job_id TEXT, provider_receipt TEXT, input_hash TEXT, output_hash TEXT,
+  qc TEXT, existing_result INTEGER NOT NULL DEFAULT 0,
+  external_submitted_at TEXT, reconciliation_reason TEXT);
 CREATE TABLE IF NOT EXISTS rate(ip TEXT, hour TEXT, n INTEGER, PRIMARY KEY(ip,hour));
 CREATE TABLE IF NOT EXISTS worker_heartbeat(id INTEGER PRIMARY KEY, worker_id TEXT, seen_at TEXT);
 -- 已有库升级（部署时逐条跑，已存在报错忽略）：
@@ -10,3 +14,14 @@ CREATE TABLE IF NOT EXISTS worker_heartbeat(id INTEGER PRIMARY KEY, worker_id TE
 -- ALTER TABLE jobs ADD COLUMN result_size INTEGER;
 -- ALTER TABLE jobs ADD COLUMN claimed_by TEXT;
 -- ALTER TABLE jobs ADD COLUMN lease_until TEXT;
+-- ALTER TABLE jobs ADD COLUMN client_request_id TEXT;
+-- CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_client_request_id ON jobs(client_request_id);
+-- ALTER TABLE jobs ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0;
+-- ALTER TABLE jobs ADD COLUMN provider_job_id TEXT;
+-- ALTER TABLE jobs ADD COLUMN provider_receipt TEXT;
+-- ALTER TABLE jobs ADD COLUMN input_hash TEXT;
+-- ALTER TABLE jobs ADD COLUMN output_hash TEXT;
+-- ALTER TABLE jobs ADD COLUMN qc TEXT;
+-- ALTER TABLE jobs ADD COLUMN existing_result INTEGER NOT NULL DEFAULT 0;
+-- ALTER TABLE jobs ADD COLUMN external_submitted_at TEXT;
+-- ALTER TABLE jobs ADD COLUMN reconciliation_reason TEXT;

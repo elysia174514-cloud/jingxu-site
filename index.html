@@ -41,14 +41,29 @@ for(const[role,title,desc,accept]of DEFS){
   const el=document.createElement(f.type.startsWith('video')?'video':'img');el.src=URL.createObjectURL(f);if(el.tagName==='VIDEO')el.muted=true;d.append(el);refresh()};
  slots.append(d);
 }
+let serviceReady=null; // null=未知，true=在线，false=离线（离线不接新单）
 function refresh(){const miss=DEFS.filter(([r])=>!files[r]).map(([,t])=>t);
- go.disabled=!!miss.length;hint.className='hint';hint.textContent=miss.length?'还缺'+miss.join('、'):'三份齐了，可以生成';}
+ go.disabled=!!miss.length||serviceReady!==true;hint.className=serviceReady===false?'err':'hint';
+ hint.textContent=serviceReady===false?'生成服务离线，暂时不能提交新单':miss.length?'还缺'+miss.join('、'):'三份齐了，可以生成';}
+async function checkReady(){try{const r=await fetch('/api/ready');const j=await r.json().catch(()=>({}));
+ serviceReady=!!j.ready;document.getElementById('ready').textContent=j.ready?'生成服务在线':'生成服务离线，暂时不能提交新单';}
+ catch{serviceReady=false;document.getElementById('ready').textContent='生成服务离线，暂时不能提交新单';}
+ if(!['生成中…','正在提交…'].includes(go.textContent))refresh();return serviceReady;}
+// client_request_id 幂等：提交前生成并持久保存，刷新/重试同一请求复用同一 ID，后端返回原订单不重复建单。
+// 素材/参数变了视为新请求，换新 ID。提交成功后清除，下一次生成是新单。
+function pendingRequestId(fingerprint){
+ try{const cur=JSON.parse(localStorage.getItem('jingxu-pending-request')||'null');
+  if(cur&&cur.id&&cur.fingerprint===fingerprint)return cur.id;
+  const id=(crypto.randomUUID?crypto.randomUUID().replace(/-/g,''):[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join(''));
+  localStorage.setItem('jingxu-pending-request',JSON.stringify({id,fingerprint}));return id;}
+ catch{return undefined;}}
+function clearPendingRequest(){try{localStorage.removeItem('jingxu-pending-request')}catch{}}
 const b64=f=>new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.onerror=rej;r.readAsDataURL(f)});
-const STAGE={queued:['已排队',3],analyzing:['正在分析参考视频',15],storyboard:['正在安排镜头',30],generating:['正在生成镜头',60],editing:['正在合成视频',85],checking:['正在检查成片',95],done:['完成',100],failed:['失败',0]};
+const STAGE={queued:['已排队',3],analyzing:['正在分析参考视频',15],storyboard:['正在安排镜头',30],generating:['正在生成镜头',60],editing:['正在合成视频',85],checking:['正在检查成片',95],reconciliation:['正在核对生成结果',90],done:['完成',100],failed:['失败',0]};
 let timer,pollFails=0;
 function clearTask(){clearInterval(timer);pollFails=0;const r=document.getElementById('result');r.querySelectorAll('video').forEach(v=>{v.pause();v.removeAttribute('src');v.load()});r.innerHTML='';document.getElementById('stage').textContent='已排队';document.getElementById('fill').style.width='3%';document.getElementById('meta').textContent='';}
 function saveHistory(id,token,dur,aspect){try{const h=JSON.parse(localStorage.getItem('jingxu-history')||'[]').filter(x=>x.id!==id);h.unshift({id,token,durationSec:dur,aspect,at:new Date().toLocaleString()});localStorage.setItem('jingxu-history',JSON.stringify(h.slice(0,20)));localStorage.setItem('jingxu-job',JSON.stringify({id,token}));}catch{}}
-function watch(id,token){clearInterval(timer);pollFails=0;const tick=()=>poll(id,token).then(()=>{pollFails=0}).catch(e=>{pollFails++;hint.className='err';hint.textContent='查询进度失败（'+e.message+'），正在重试…';if(pollFails>=10){clearInterval(timer);hint.textContent='查询进度连续失败，请刷新页面或从我的历史重新打开';go.disabled=false;go.textContent='生成视频'}});tick();timer=setInterval(tick,2000);}
+function watch(id,token){clearInterval(timer);pollFails=0;const tick=()=>poll(id,token).then(()=>{pollFails=0}).catch(e=>{pollFails++;hint.className='err';hint.textContent='查询进度失败（'+e.message+'），正在重试…';if(pollFails>=10){clearInterval(timer);hint.textContent='查询进度连续失败，请刷新页面或从我的历史重新打开';go.textContent='生成视频';refresh()}});tick();timer=setInterval(tick,2000);}
 async function poll(id,token){
  const r=await fetch(`/api/jobs/${id}?token=${encodeURIComponent(token)}`);const j=await r.json();
  if(!r.ok)throw new Error(j.error||'查询失败');
@@ -56,26 +71,30 @@ async function poll(id,token){
  document.getElementById('stage').textContent=label;document.getElementById('fill').style.width=pct+'%';
  document.getElementById('meta').textContent=`任务 ${j.id} · ${j.durationSec}秒 · ${j.aspect||'9:16'}`+(j.error?' · '+j.error:'');
  if(j.stage==='done'){clearInterval(timer);const url=`/api/jobs/${id}/result?token=${encodeURIComponent(token)}`;
-  document.getElementById('result').innerHTML=`<video controls playsinline src="${url}"></video><br><a class="dl" href="${url}&download=1" download="${id}.mp4">下载 MP4</a>`;go.disabled=false;go.textContent='再次生成';hint.className='hint';hint.textContent='';}
- if(j.stage==='failed'){clearInterval(timer);go.disabled=false;go.textContent='重新生成';}
+  document.getElementById('result').innerHTML=`<video controls playsinline src="${url}"></video><br><a class="dl" href="${url}&download=1" download="${id}.mp4">下载 MP4</a>`;go.textContent='再次生成';refresh();}
+ if(j.stage==='failed'){clearInterval(timer);go.textContent='重新生成';refresh();}
 }
 go.onclick=async()=>{clearTask();document.getElementById('task').style.display='none';go.disabled=true;go.textContent='正在提交…';hint.className='hint';hint.textContent='';
  try{
+  if(!(await checkReady()))throw new Error('生成服务离线，暂时不能提交新单');
+  const fingerprint=DEFS.map(([r])=>r+':'+files[r].name+':'+files[r].size).join('|')+'|'+document.getElementById('dur').value+'|'+document.getElementById('aspect').value;
   const payload={name:'镜序视频',durationSec:+document.getElementById('dur').value,aspect:document.getElementById('aspect').value,language:'中文',
+   clientRequestId:pendingRequestId(fingerprint),
    files:await Promise.all(DEFS.map(async([role])=>({role,name:files[role].name,mime:files[role].type,dataBase64:await b64(files[role])})))};
   const r=await fetch('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
   const j=await r.json();if(!r.ok)throw new Error(j.error||'提交失败');
+  clearPendingRequest();
   saveHistory(j.id,j.token,j.durationSec,j.aspect);
   document.getElementById('task').style.display='block';go.textContent='生成中…';
   watch(j.id,j.token);
- }catch(e){hint.className='err';hint.textContent=e.message;go.disabled=false;go.textContent='生成视频'}
+ }catch(e){hint.className='err';hint.textContent=e.message;go.textContent='生成视频';refresh();if(serviceReady===false)hint.textContent=e.message;}
 };
 document.getElementById('historyBtn').onclick=()=>{const box=document.getElementById('history'),list=document.getElementById('historyList');box.style.display=box.style.display==='none'?'block':'none';
  let h=[];try{h=JSON.parse(localStorage.getItem('jingxu-history')||'[]')}catch{}
  if(!h.length){const s=JSON.parse(localStorage.getItem('jingxu-job')||'null');if(s)h=[{id:s.id,token:s.token,at:'最近任务'}]}
  list.innerHTML=h.length?'':'暂无记录';
  for(const x of h){const b=document.createElement('button');b.style.cssText='display:block;width:100%;text-align:left;margin:6px 0;background:#f5f8fc;color:#15263c;border:1px solid #dbe5f0;height:44px';b.textContent=`${x.id} · ${x.durationSec||''}秒 ${x.aspect||''} · ${x.at||''}`;b.onclick=()=>{clearTask();document.getElementById('task').style.display='block';box.style.display='none';watch(x.id,x.token)};list.append(b)}};
-fetch('/api/ready').then(async r=>{const j=await r.json().catch(()=>({}));document.getElementById('ready').textContent=j.ready?'生成服务在线':'生成服务暂时排队中，提交后会按顺序处理';}).catch(()=>{});
+checkReady();setInterval(checkReady,15000);
 try{const s=JSON.parse(localStorage.getItem('jingxu-job'));if(s){document.getElementById('task').style.display='block';watch(s.id,s.token)}}catch{}
 refresh();
 </script></body></html>
