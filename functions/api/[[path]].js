@@ -167,6 +167,27 @@ function channelOf(hb, activeCount) {
   return { online, ageSec, storage, storageCheckedAt: hb?.storage_checked_at || null,
     capacity, busy, reportedBusy, idleSlots, available: online && storage && idleSlots > 0 };
 }
+// live-orders 门闩（生产授权开关）：默认关闭，管理员经 D1 site_config 开启。
+// fail-closed：表/行未迁移、查询失败、值非 1 一律视为关闭，真实新单拒收；
+// 心跳恢复只代表执行端在线，不代表已授权接真实单。开启条件：安全+合法通道实证、用户正式验收后。
+async function liveOrdersEnabled(db) {
+  try {
+    const r = await db.prepare('SELECT live_orders_enabled FROM site_config WHERE id=1').first();
+    return r?.live_orders_enabled === 1;
+  } catch { return false; }
+}
+// 执行端认证（配对 HMAC 为主，legacy 直比仅 legacy_enabled=1）：/worker/* 与
+// existing 测试单放行共用同一把尺，公网伪造 existing 标记无 worker 凭据不放行。
+async function workerAuthed(db, env, presented) {
+  if (!env.WORKER_KEY || !presented || presented.length > 512) return false;
+  let row = null;
+  try { row = await db.prepare('SELECT key_hmac, legacy_enabled FROM worker_auth WHERE id=1').first(); }
+  catch { try { row = await db.prepare('SELECT key_hmac FROM worker_auth WHERE id=1').first(); } catch { row = null; } } // 新列未迁移时退回旧查询
+  if (row?.legacy_enabled !== 0 && timingSafeEqual(presented, env.WORKER_KEY)) return true;
+  const hmac = await keyHmac(env.WORKER_KEY, presented);
+  // 无配对记录也与全零摘要比对，保持路径一致；全零永不命中真实 HMAC。
+  return timingSafeEqual(hmac, row?.key_hmac || '0'.repeat(64));
+}
 async function readChannel(db) {
   let hb = null, activeCount = 0;
   try { hb = await db.prepare('SELECT * FROM worker_heartbeat WHERE id=1').first(); } catch { hb = null; }
@@ -182,7 +203,8 @@ export async function onRequest({ request, env, params }) {
   const url = new URL(request.url);
   const db = env.DB, now = new Date().toISOString();
 
-  if (p === '/health') return json({ ok: !!(env.DB && env.BUCKET && env.WORKER_KEY), db: !!env.DB, bucket: !!env.BUCKET, workerKey: !!env.WORKER_KEY });
+  if (p === '/health') return json({ ok: !!(env.DB && env.BUCKET && env.WORKER_KEY), db: !!env.DB, bucket: !!env.BUCKET, workerKey: !!env.WORKER_KEY,
+    liveOrders: env.DB ? await liveOrdersEnabled(db) : false });
   if (!env.DB || !env.BUCKET) return json({ error: '后台存储未绑定，请稍后再试' }, 503);
 
   // 就绪检查只读：查心跳表 + 缓存的存储探针结果，绝不在此写/删 KV
@@ -190,8 +212,11 @@ export async function onRequest({ request, env, params }) {
   // 存储真读写探针只在 worker 心跳时低频执行（10 分钟一次），结果存心跳表。
   if (p === '/ready') {
     const ch = await readChannel(db);
-    const ready = ch.available;
-    return json({ ready, db: true, storage: ch.storage, storageCheckedAt: ch.storageCheckedAt,
+    const liveOrders = await liveOrdersEnabled(db);
+    // ready=可接真实新单：通道可用且门闩开启。门闩关时 ready=false（503），
+    // channel.available 仍如实反映执行端在线/空闲，不混为一谈。
+    const ready = ch.available && liveOrders;
+    return json({ ready, liveOrders, db: true, storage: ch.storage, storageCheckedAt: ch.storageCheckedAt,
       worker: { online: ch.online, lastSeen: ch.hb?.seen_at || null, ageSec: ch.ageSec },
       channel: { available: ch.available, capacity: ch.capacity, busy: ch.busy, reportedBusy: ch.reportedBusy, idleSlots: ch.idleSlots } },
       ready ? 200 : 503);
@@ -213,17 +238,27 @@ export async function onRequest({ request, env, params }) {
       const existing = await db.prepare('SELECT * FROM jobs WHERE client_request_id=?').bind(String(clientRequestId)).first().catch(() => null);
       if (existing) return dedupeReply(existing);
     }
-    // 执行器离线/存储探针未过/生成通道无空闲名额：一律拒新单 503（不排队收单让人干等；
-    // 幂等重试上面已放行返回原单）。
+    // live-orders 门闩（默认关闭）：真实新单直接拒收 403，不进队列、不存素材。
+    // 唯一例外：existing=true 既有成片回传测试单，且必须带执行端凭据（x-worker-key
+    // 过 workerAuthed）——公网只标 existing 无凭据不放行，防伪造标记绕门闩。
+    // 幂等重试上面已放行返回原单（不是新单）。
+    const isExistingTest = b.existing === true
+      && await workerAuthed(db, env, request.headers.get('x-worker-key') || '');
+    if (!isExistingTest && !(await liveOrdersEnabled(db)))
+      return json({ error: '暂停接单：真实生成尚未开放', code: 'LIVE_ORDERS_DISABLED', ready: false, liveOrders: false }, 403);
+    // 执行器离线/存储探针未过/生成通道无空闲名额：一律拒新单 503（不排队收单让人干等）。
+    // existing 测试单是自家验证路径，不受通道名额/限流拦截（回传仍走领取/complete 全校验）。
     const ch = await readChannel(db);
-    if (!ch.available) return json({ error: !ch.online ? '生成服务离线，暂时不能提交新单'
+    if (!isExistingTest && !ch.available) return json({ error: !ch.online ? '生成服务离线，暂时不能提交新单'
       : !ch.storage ? '生成服务存储异常，暂时不能提交新单' : '生成通道忙碌，暂时不能提交新单，请稍后再试',
       ready: false, channel: { available: false, capacity: ch.capacity, busy: ch.busy, idleSlots: ch.idleSlots } }, 503);
-    const ip = request.headers.get('cf-connecting-ip') || 'unknown';
-    const hour = now.slice(0, 13);
-    const c = await db.prepare('SELECT n FROM rate WHERE ip=? AND hour=?').bind(ip, hour).first();
-    if (c && c.n >= 10) return json({ error: '太频繁，稍后再试' }, 429);
-    await db.prepare('INSERT INTO rate(ip,hour,n) VALUES(?,?,1) ON CONFLICT(ip,hour) DO UPDATE SET n=n+1').bind(ip, hour).run();
+    if (!isExistingTest) {
+      const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+      const hour = now.slice(0, 13);
+      const c = await db.prepare('SELECT n FROM rate WHERE ip=? AND hour=?').bind(ip, hour).first();
+      if (c && c.n >= 10) return json({ error: '太频繁，稍后再试' }, 429);
+      await db.prepare('INSERT INTO rate(ip,hour,n) VALUES(?,?,1) ON CONFLICT(ip,hour) DO UPDATE SET n=n+1').bind(ip, hour).run();
+    }
     if (b.files.length > 12) return json({ error: '最多12个文件' }, 400);
     if (b.files.some(f => f.role) && !['reference', 'product', 'model'].every(r => b.files.filter(f => f.role === r).length === 1)) return json({ error: '需参考视频、商品白底图、模特图各一份' }, 400);
     const id = 'JX-' + rand(6).toUpperCase(), tok = rand(24);
@@ -239,11 +274,11 @@ export async function onRequest({ request, env, params }) {
     }
     try {
       await db.prepare(`INSERT INTO jobs(id,token_hash,name,brief,template,duration_sec,language,aspect,status,stage,files,created_at,updated_at,client_request_id,claim_generation,existing_result)
-        VALUES(?,?,?,?,?,?,?,?,'queued','queued',?,?,?,?,0,0)`)
+        VALUES(?,?,?,?,?,?,?,?,'queued','queued',?,?,?,?,0,?)`)
         .bind(id, await sha(tok), String(b.name || '未命名项目').slice(0, 60), String(b.brief || '').slice(0, 1000),
           String(b.template || '').slice(0, 60), [5, 10, 15, 20, 25, 30].includes(+b.durationSec) ? +b.durationSec : 15,
           String(b.language || '中文').slice(0, 20), ['9:16', '16:9', '1:1'].includes(b.aspect) ? b.aspect : '9:16', JSON.stringify(saved), now, now,
-          clientRequestId ? String(clientRequestId) : null).run();
+          clientRequestId ? String(clientRequestId) : null, isExistingTest ? 1 : 0).run();
     } catch (e) {
       // 并发同 client_request_id 撞唯一约束：清掉刚存的素材，返回原订单。
       if (clientRequestId) {
@@ -304,17 +339,7 @@ export async function onRequest({ request, env, params }) {
 
     // 认证：已配对 HMAC 为主；旧 WORKER_KEY 直比仅 legacy_enabled=1 时允许，
     // 配对成功自动关闭（legacy_enabled=0），管理员可经 D1 重开。均恒定时间比较。
-    let authed = false;
-    if (env.WORKER_KEY && presented && presented.length <= 512) {
-      let row = null;
-      try { row = await db.prepare('SELECT key_hmac, legacy_enabled FROM worker_auth WHERE id=1').first(); }
-      catch { try { row = await db.prepare('SELECT key_hmac FROM worker_auth WHERE id=1').first(); } catch { row = null; } } // 新列未迁移时退回旧查询
-      if (row?.legacy_enabled !== 0 && timingSafeEqual(presented, env.WORKER_KEY)) authed = true;
-      const hmac = await keyHmac(env.WORKER_KEY, presented);
-      // 无配对记录也与全零摘要比对，保持路径一致；全零永不命中真实 HMAC。
-      if (timingSafeEqual(hmac, row?.key_hmac || '0'.repeat(64))) authed = true;
-    }
-    if (!authed) return json({ error: 'unauthorized' }, 401);
+    if (!(await workerAuthed(db, env, presented))) return json({ error: 'unauthorized' }, 401);
 
     // 心跳上报 capacity（总名额）/busy（在途数）；未上报时保留旧值（子命令心跳不覆盖常驻上报）。
     const touchHeartbeat = async (workerId, report = {}) => {
