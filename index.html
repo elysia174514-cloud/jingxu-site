@@ -41,14 +41,14 @@ for(const[role,title,desc,accept]of DEFS){
   const el=document.createElement(f.type.startsWith('video')?'video':'img');el.src=URL.createObjectURL(f);if(el.tagName==='VIDEO')el.muted=true;d.append(el);refresh()};
  slots.append(d);
 }
-let serviceReady=null,serviceState=null; // ready=可接单 busy=通道忙碌 offline=离线（忙碌/离线都不接新单，后端同步拒单）
-const STATE_TEXT={busy:'生成通道忙碌，暂时不能提交新单，请稍后再试',offline:'生成服务离线，暂时不能提交新单'};
+let serviceReady=null,serviceState=null; // ready=可接单 paused=门闩关闭暂停接单 busy=通道忙碌 offline=离线（都不接新单，后端同步拒单）
+const STATE_TEXT={paused:'暂停接单，真实生成尚未开放',busy:'生成通道忙碌，暂时不能提交新单，请稍后再试',offline:'生成服务离线，暂时不能提交新单'};
 function refresh(){const miss=DEFS.filter(([r])=>!files[r]).map(([,t])=>t);
  go.disabled=!!miss.length||serviceReady!==true;hint.className=serviceReady===false?'err':'hint';
  hint.textContent=serviceReady===false?(STATE_TEXT[serviceState]||STATE_TEXT.offline):miss.length?'还缺'+miss.join('、'):'三份齐了，可以生成';}
 async function checkReady(){try{const r=await fetch('/api/ready');const j=await r.json().catch(()=>({}));
  serviceReady=!!j.ready;
- serviceState=j.ready?'ready':(j.worker&&j.worker.online?'busy':'offline');
+ serviceState=j.ready?'ready':(j.liveOrders===false?'paused':(j.worker&&j.worker.online?'busy':'offline'));
  const idle=j.channel&&Number.isInteger(j.channel.idleSlots)?j.channel.idleSlots:null;
  document.getElementById('ready').textContent=j.ready?('生成服务在线'+(idle!==null?' · 空闲名额 '+idle:'')):(STATE_TEXT[serviceState]||STATE_TEXT.offline);}
  catch{serviceReady=false;serviceState='offline';document.getElementById('ready').textContent=STATE_TEXT.offline;}

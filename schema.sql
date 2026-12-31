@@ -16,6 +16,13 @@ CREATE TABLE IF NOT EXISTS worker_heartbeat(id INTEGER PRIMARY KEY, worker_id TE
 CREATE TABLE IF NOT EXISTS worker_auth(id INTEGER PRIMARY KEY, key_hmac TEXT, paired_at TEXT, pairing_until TEXT,
   pairing_token_hash TEXT, legacy_enabled INTEGER NOT NULL DEFAULT 1);
 INSERT OR IGNORE INTO worker_auth(id) VALUES(1);
+-- live-orders 门闩（生产授权开关）：默认 0 关闭，真实新单 POST /jobs 拒收 403 LIVE_ORDERS_DISABLED；
+-- 心跳在线只代表执行端活着，不代表授权接单。existing=true 回传测试单须带执行端凭据才放行。
+-- 开启条件：安全+合法生成通道实证、用户正式验收后，管理员手动开启（不自动开）。
+CREATE TABLE IF NOT EXISTS site_config(id INTEGER PRIMARY KEY, live_orders_enabled INTEGER NOT NULL DEFAULT 0);
+INSERT OR IGNORE INTO site_config(id, live_orders_enabled) VALUES(1, 0);
+-- 管理员开启真实接单：UPDATE site_config SET live_orders_enabled=1 WHERE id=1;
+-- 管理员关闭（暂停接单）：UPDATE site_config SET live_orders_enabled=0 WHERE id=1;
 -- 已有库升级（部署时逐条跑，已存在报错忽略）：
 -- ALTER TABLE jobs ADD COLUMN aspect TEXT;
 -- ALTER TABLE jobs ADD COLUMN result_size INTEGER;
