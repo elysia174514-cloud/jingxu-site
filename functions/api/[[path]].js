@@ -271,8 +271,10 @@ export async function onRequest({ request, env, params }) {
   if (p.startsWith('/worker/')) {
     const presented = request.headers.get('x-worker-key') || '';
 
-    // 一次性配对：仅管理员经 D1 控制台开启的窗口（worker_auth.pairing_until > now）内接受，
-    // 原子写入 HMAC 并清窗口，单次消费；窗口外/过期/已消费一律 403。明文不落库。
+    // 一次性配对（加固）：必须带高熵一次性授权令牌（x-pairing-token 头），
+    // 服务端只存令牌 SHA-256 摘要（worker_auth.pairing_token_hash，管理员经 D1 写入），
+    // 恒定时间比对；窗口未过期+摘要命中才原子消费（清窗口+清摘要+关闭 legacy 直比）。
+    // 无令牌/错令牌/窗口外/过期/已消费一律 403，禁止无凭据公网配对窗。明文不落库。
     if (p === '/worker/pair' && request.method === 'POST') {
       if (!env.WORKER_KEY) return json({ error: 'pairing not ready' }, 503);
       if (!presented || presented.length > 512) return json({ error: 'unauthorized' }, 401);
@@ -282,24 +284,35 @@ export async function onRequest({ request, env, params }) {
       if (c && c.n >= 10) return json({ error: '太频繁，稍后再试' }, 429);
       await db.prepare('INSERT INTO rate(ip,hour,n) VALUES(?,?,1) ON CONFLICT(ip,hour) DO UPDATE SET n=n+1')
         .bind('pair:' + ip, hour).run().catch(() => {});
+      const token = request.headers.get('x-pairing-token') || '';
+      let row = null;
+      try { row = await db.prepare('SELECT pairing_until, pairing_token_hash FROM worker_auth WHERE id=1').first(); }
+      catch { return json({ error: 'pairing not ready' }, 503); } // 新列未迁移
+      const tokenHash = token && token.length <= 512 ? await sha(token) : '0'.repeat(64);
+      const storedHash = row?.pairing_token_hash || null;
+      if (!row?.pairing_until || !(row.pairing_until > now) || !storedHash || !timingSafeEqual(tokenHash, storedHash))
+        return json({ error: 'pairing window closed' }, 403);
       const hmac = await keyHmac(env.WORKER_KEY, presented);
       let r;
       try {
-        r = await db.prepare(`UPDATE worker_auth SET key_hmac=?, paired_at=?, pairing_until=NULL
-          WHERE id=1 AND pairing_until IS NOT NULL AND pairing_until > ?`).bind(hmac, now, now).run();
-      } catch { return json({ error: 'pairing not ready' }, 503); } // 表未迁移
+        r = await db.prepare(`UPDATE worker_auth SET key_hmac=?, paired_at=?, pairing_until=NULL, pairing_token_hash=NULL, legacy_enabled=0
+          WHERE id=1 AND pairing_until IS NOT NULL AND pairing_until > ? AND pairing_token_hash=?`).bind(hmac, now, now, storedHash).run();
+      } catch { return json({ error: 'pairing not ready' }, 503); }
       if ((r?.meta?.changes || 0) !== 1) return json({ error: 'pairing window closed' }, 403);
       return json({ ok: true, paired: true });
     }
 
-    // 认证：旧 WORKER_KEY 直比 或 已配对 HMAC 任一通过（均恒定时间比较）。
-    let authed = !!env.WORKER_KEY && timingSafeEqual(presented, env.WORKER_KEY);
+    // 认证：已配对 HMAC 为主；旧 WORKER_KEY 直比仅 legacy_enabled=1 时允许，
+    // 配对成功自动关闭（legacy_enabled=0），管理员可经 D1 重开。均恒定时间比较。
+    let authed = false;
     if (env.WORKER_KEY && presented && presented.length <= 512) {
+      let row = null;
+      try { row = await db.prepare('SELECT key_hmac, legacy_enabled FROM worker_auth WHERE id=1').first(); }
+      catch { try { row = await db.prepare('SELECT key_hmac FROM worker_auth WHERE id=1').first(); } catch { row = null; } } // 新列未迁移时退回旧查询
+      if (row?.legacy_enabled !== 0 && timingSafeEqual(presented, env.WORKER_KEY)) authed = true;
       const hmac = await keyHmac(env.WORKER_KEY, presented);
-      let stored = null;
-      try { stored = (await db.prepare('SELECT key_hmac FROM worker_auth WHERE id=1').first())?.key_hmac || null; } catch { stored = null; }
       // 无配对记录也与全零摘要比对，保持路径一致；全零永不命中真实 HMAC。
-      if (timingSafeEqual(hmac, stored || '0'.repeat(64))) authed = true;
+      if (timingSafeEqual(hmac, row?.key_hmac || '0'.repeat(64))) authed = true;
     }
     if (!authed) return json({ error: 'unauthorized' }, 401);
 
