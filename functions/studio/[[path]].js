@@ -207,7 +207,7 @@ async function handle({request:r,env,waitUntil}){
  if(p==='status'&&(!db||!env.BUCKET||preview))return out({version:5,storage:false,enabled:false,reason:'预览环境未接入生产数据'});
  check(db&&env.BUCKET&&!preview,'当前站点未接入存储',503);
  await init(db);
- const sql=(query,...a)=>db.prepare(query).bind(...a),first=(...a)=>sql(...a).first(),run=(...a)=>sql(...a).run();
+ const sql=(query,...a)=>a.length?db.prepare(query).bind(...a):db.prepare(query),first=(...a)=>sql(...a).first(),run=(...a)=>sql(...a).run();
  const rate=async(k,max,period=3600000)=>{
   const end=(Math.floor(now/period)+1)*period;
   const row=await first('INSERT INTO v5_rate(k,n,expires) VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=n+1 RETURNING n',k+end,end);
@@ -229,7 +229,7 @@ async function handle({request:r,env,waitUntil}){
   await rate('signin'+ip,24,900000);
   const b=await body(r);
   if(b.action==='logout'){if(session)await run('DELETE FROM v5_sessions WHERE k=?',session);return out({ok:true},200,cookie('',0))}
-  check(HEX64.test(b.name)&&HEX64.test(b.proof),'请填写工作台账号和口令');
+  check(HEX64.test(b.name)&&HEX64.test(b.proof),'请填写本站账号和口令');
   const id=await sha('v5:'+b.name),proof=await sha(id+':'+b.proof);
   if(b.action==='register'){
    await rate('join'+ip,4,day);await rate('registrations',80,day);
@@ -249,8 +249,8 @@ async function handle({request:r,env,waitUntil}){
   if(!env.STUDIO_NODE_SECRET||!n)reason='生成服务尚未连接';
   else if(now-n.at>120000)reason='云端执行器离线';
   else if(!cfg.ready)reason=cfg.reason||'生成接口未就绪';
-  else if(!user)reason='登录工作台后可提交';
-  else if(!access)reason='此工作台尚未开通生成预算';
+  else if(!user)reason='登录后可提交';
+  else if(!access)reason='此空间尚未开通生成预算';
   else if(!cfg.credits)reason='视频额度不足';
   const spent=owner?await first("SELECT COALESCE(SUM(held),0) used,COALESCE(SUM(CASE WHEN status NOT IN ('done','failed') THEN credit ELSE 0 END),0) pending,COUNT(*) orders FROM v5_orders WHERE uid=? AND held>0",user):null;
   if(!reason&&!live&&spent?.orders)reason='私测订单已提交，等待验收';
@@ -260,7 +260,7 @@ async function handle({request:r,env,waitUntil}){
  }
  if(get&&p==='status')return out(await gate(uid));
  if(!node){
-  check(uid,'请先进入个人工作台',401);
+  check(uid,'请先进入我的空间',401);
   if(post)await rate('post'+uid,125);
   if(p==='media'&&post){
    const bytes=await raw(r,limit),h=await shaBuf(bytes),mime=typeOf(bytes);

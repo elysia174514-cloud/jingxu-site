@@ -3,14 +3,14 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#f5f8fc"><meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; base-uri 'none'; object-src 'none'; form-action 'self'">
-<title>全自动 AI 生成视频工作台</title>
-<link rel="icon" href="/studio-mark.svg"><link rel="stylesheet" href="/studio-v5.css?v=501">
-<script src="/studio-v5.js?v=501" defer></script></head>
+<title>全自动 AI 视频工坊</title>
+<link rel="icon" href="/studio-mark.svg"><link rel="stylesheet" href="/studio-v5.css?v=502">
+<script src="/studio-v5.js?v=502" defer></script></head>
 <body>
 <header><div class="wrap nav">
-<a class="brand" href="#make"><img width="34" height="34" src="/studio-mark.svg" alt="">全自动 AI 生成视频工作台</a>
+<a class="brand" href="#make"><img width="34" height="34" src="/studio-mark.svg" alt="">全自动 AI 视频工坊</a>
 <nav aria-label="主导航"><a href="#make">创作台</a><a href="#tasks">我的任务</a><a href="#library">成片库</a></nav>
-<button id="account" class="soft"><i data-ico="user"></i><span>登录工作台</span></button>
+<button id="account" class="soft"><i data-ico="user"></i><span>登录</span></button>
 </div></header>
 <main class="wrap">
 <section id="make">
@@ -36,12 +36,12 @@
 <label>生成数量<select id="count"><option value="1">1 条</option><option value="2">2 条</option><option value="3">3 条</option></select></label>
 <label>每条自动返工<select id="rework"><option value="1">最多 1 段</option><option value="2">最多 2 段</option><option value="0">关闭</option></select></label>
 </div>
-<details id="quote"><summary><span>预估基础费用</span><strong id="price"></strong></summary><p id="breakdown"></p></details>
+<div id="format"><span>输出格式</span><b>MP4 · 720 × 1280</b></div><details id="quote" hidden><summary><span>预估基础费用</span><strong id="price"></strong></summary><p id="breakdown"></p></details>
 </aside></div>
 <div class="actionBar"><div class="hints">
 <label class="consent"><input id="auth" type="checkbox">我有权使用所选素材，模特已成年并授权</label>
 <div id="availability" role="status"></div></div>
-<div class="buttons"><button id="save" class="plain"><i data-ico="cloud"></i>保存草稿</button>
+<div class="buttons"><button id="save" disabled class="plain"><i data-ico="cloud"></i>保存草稿</button>
 <button class="primary" disabled id="go"><i data-ico="play"></i><span>生成视频</span></button></div></div>
 <div id="progress" role="status" hidden></div>
 </div>
@@ -56,13 +56,13 @@
 <footer><span id="server"></span><a href="/history-v4">旧版任务记录</a><a href="https://runway.com/" target="_blank" rel="noopener noreferrer">Powered by Runway</a></footer>
 </main>
 <dialog id="access"><form id="login">
-<div class="label"><h2 id="accessTitle">个人工作台</h2><button type="button" class="bare close" aria-label="关闭"><i data-ico="x"></i></button></div>
-<div id="signed" hidden><p>本机可以查看这个账号的私有草稿、制作进度和成片。</p><p id="who"></p><p id="balance"></p><button id="exit" type="button" class="plain">退出工作台</button></div>
+<div class="label"><h2 id="accessTitle">我的空间</h2><button type="button" class="bare close" aria-label="关闭"><i data-ico="x"></i></button></div>
+<div id="signed" hidden><p>本机可以查看这个账号的私有草稿、制作进度和成片。</p><p id="who"></p><p id="balance"></p><button id="exit" type="button" class="plain">退出空间</button></div>
 <div id="unsigned">
-<p>用工作台账号在手机和电脑间同步。无需登录 GPT 或 Muse。</p>
+<p>创建一次账号，就能在电脑和手机上查看自己的素材与成片。</p>
 <div class="switch"><button id="signin" class="active" type="button">登录</button><button id="join" type="button">创建账号</button></div>
-<label>工作台账号<input autocomplete="username" id="name" minlength="3" maxlength="50" required placeholder="自定义账号，至少 3 个字符"></label>
-<label>工作台口令<input id="password" type="password" autocomplete="current-password" minlength="12" maxlength="128" required placeholder="至少 12 个字符"></label>
+<label>本站账号<input autocomplete="username" id="name" minlength="3" maxlength="50" required placeholder="自定义账号，至少 3 个字符"></label>
+<label>登录口令<input id="password" type="password" autocomplete="current-password" minlength="12" maxlength="128" required placeholder="至少 12 个字符"></label>
 <label id="repeat" hidden>确认口令<input id="confirm" type="password" autocomplete="new-password" placeholder="再输入一次"></label>
 <p id="loginHint">请使用本网站专用口令，勿填写第三方账号密码或 API 密钥。</p>
 <button id="submit" class="primary">登录</button></div>
