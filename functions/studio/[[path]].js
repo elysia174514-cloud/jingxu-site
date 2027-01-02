@@ -506,6 +506,14 @@ async function nWorker(c){
  check(await nAuth(db,env,r),'需要原站已配对的执行端',401);
  const path=url.pathname.slice(netRoot.length);
  if(path==='help'&&get)return out(contract());
+ if(path==='report'&&get){
+  const rec=await first("SELECT o.*,v.canplay,v.played,v.verified,v.again FROM v5_orders o LEFT JOIN v5_observed v ON o.id=v.id WHERE "+slotSQL+" LIMIT 1");
+  if(!rec)return out({order:null});
+  const s=JSON.parse(rec.state),dest=JSON.parse(rec.result||'null');
+  return out({code:orderCode(rec.id),stage:rec.stage,status:rec.status,paused:!!rec.pause,
+   started:s.started,submitted:s.submitted,picked:s.picked||null,receipts:s.attempts.map(t=>({attempt:t.attempt,id:t.taskId||null,videoId:t.videoId||null,raw:t.raw||null})),
+   finished:dest?.archivedAt||null,output:dest?.sha||null,canplay:rec.canplay,played:rec.played,verified:rec.verified,again:rec.again})
+ }
  if(['check','poll','stop'].includes(path)&&post){
   const b=await body(r);
   const poll=path==='poll';
@@ -613,13 +621,13 @@ function contextFor(row){
 async function nPoll(c,info){
  const {first,now}=c;
  const filter=info.publicOrders?netTag:slotSQL;
- const row=await first("UPDATE v5_orders SET status='running',stage='已领取，正在分析素材',updated=?,until_ms=?,version=version+1,attempt=attempt+1 WHERE id=(SELECT id FROM v5_orders WHERE "+filter+" AND pause=0 AND status='queued' ORDER BY created LIMIT 1) AND NOT EXISTS (SELECT 1 FROM v5_orders WHERE "+netTag+" AND pause=0 AND status IN ('running','reconcile')) RETURNING *",now,now+netTime);
+ const row=await first("UPDATE v5_orders SET status='running',stage='已领取，正在分析素材',state=json_set(state,'$.picked',?,'$.events[#]',json_object('name','协作端已自动领取','at',?)),updated=?,until_ms=?,version=version+1,attempt=attempt+1 WHERE id=(SELECT id FROM v5_orders WHERE "+filter+" AND pause=0 AND status='queued' ORDER BY created LIMIT 1) AND NOT EXISTS (SELECT 1 FROM v5_orders WHERE "+netTag+" AND pause=0 AND status IN ('running','reconcile')) RETURNING *",now,now,now,now+420000);
  if(row)return out({ok:true,order:contextFor(row)});
  const active=await first("SELECT * FROM v5_orders WHERE "+filter+" AND pause=0 AND status IN ('running','reconcile') ORDER BY created LIMIT 1");
  if(active&&now>=active.until_ms&&!active.pause){
   const state=JSON.parse(active.state),unconfirmed=state.attempts.some(x=>!x.taskId);
   const again=await first("UPDATE v5_orders SET until_ms=?,version=version+1,status=?,stage=? WHERE id=? AND version=? AND pause=0 RETURNING *",
-   now+netTime,unconfirmed?'reconcile':active.status,unconfirmed?'委派回执待核实，禁止重派':active.stage,active.id,active.version);
+   now+420000,unconfirmed?'reconcile':active.status,unconfirmed?'委派回执待核实，禁止重派':active.stage,active.id,active.version);
   if(again)return out({ok:true,resume:true,order:contextFor(again)})
  }
  return out({ok:true,order:null,waiting:!!active,privateAvailable:info.privateOrders,protocol:NET})
@@ -684,7 +692,12 @@ async function nAction(c,path){
  }
  check(['running','reconcile'].includes(row.status),'任务未领取或已结束',409);
  const connection=await nInfo(c);
- const writable=connection.active&&!row.pause&&(spec.reservation==='first-private-v1'||connection.publicOrders);
+ const fresh=connection.active;
+ const pilot=spec.reservation==='first-private-v1';
+ // An authenticated callback may outlast the idle poll freshness window. Only a new intent needs a fresh poll.
+ const config=JSON.parse((await first('SELECT config FROM v5_node WHERE id=2'))?.config||'{}');
+ const returning=pilot&&!!a&&config.jobs&&!config.stopped&&env.JX_STOP!=='1'&&['raw','review','qc','finish'].includes(op);
+ const writable=!row.pause&&(returning||fresh&&(pilot||connection.publicOrders));
  if(!['receipt','unknown','video','fail'].includes(op))check(writable,'已请求暂停或停止接单',409);
  if(get&&roles.includes(op)){
   const m=await first("SELECT mime FROM v5_media WHERE uid=? AND hash=? AND expires>?",row.uid,spec[op],now);
@@ -702,7 +715,7 @@ async function nAction(c,path){
  const changed=async(stage,data={},status='running',error=null,result=null)=>{
   timeline(s,stage,now);
   const rec=await first("UPDATE v5_orders SET stage=?,updated=?,until_ms=?,version=version+1,state=?,status=?,error=?,result=? WHERE id=? AND version=? AND pause=? RETURNING version",
-   stage,now,now+netTime,JSON.stringify(s),status,error,result&&JSON.stringify(result),row.id,row.version,row.pause);
+   stage,now,now+420000,JSON.stringify(s),status,error,result&&JSON.stringify(result),row.id,row.version,row.pause);
   check(rec,'任务已变化，请读 state，禁止重复委派',409);
   return out({ok:true,code,stage,...data})
  };
@@ -711,6 +724,8 @@ async function nAction(c,path){
   const bytes=await raw(r,MAX_RESULT),h=await shaBuf(bytes);
   check(!roles.some(k=>spec[k]===h),'禁止回传原始素材',422);
   const done=op==='finish';
+  const past=await first("SELECT 1 AS used FROM sqlite_master WHERE type='table' AND name='jobs'");
+  if(past)check(!await first('SELECT 1 AS used FROM jobs WHERE output_hash=? LIMIT 1',h),'禁止使用历史成片',422);
   if(!done)check(url.searchParams.get('attempt')===String(a.attempt),'原片代次错误',409);
   if(!done&&a.raw===h)return out({ok:true,sha:h,existing:true});
   check(!calls.some(x=>x.raw===h),'不能用原片冒充成片或重复返工',422);
@@ -719,7 +734,8 @@ async function nAction(c,path){
   const seconds=done?spec.duration:a.seconds;
   const v=validateMovie(bytes,seconds,done);
   if(!done){
-   await storePut(env,mediaRoot(row,h),bytes,'video/mp4');
+   if(isKV(env.BUCKET))await env.BUCKET.put(mediaRoot(row,h),bytes,{expirationTtl:604800});
+   else await storePut(env,mediaRoot(row,h),bytes,'video/mp4');
    a.raw=h;a.receivedAt=now;a.frames=v.count;
    return changed('无声原片已接收，逐镜质检中',{sha:h,frames:v.count})
   }
@@ -730,7 +746,7 @@ async function nAction(c,path){
   await storePut(env,dest,bytes,'video/mp4');
   const saved=await storeGet(env,dest);
   check(saved&&await shaBuf(saved)===h,'云端文件仍在同步，请仅重传同一成片',503);
-  const result={sha:h,size:bytes.length,frames:v.count,quality:qc,archivedAt:now,renderMs:now-s.started};
+  const archivedAt=Date.now(),result={sha:h,size:bytes.length,frames:v.count,quality:qc,archivedAt,renderMs:archivedAt-s.started};
   return changed('成片已归档',{sha:h,frames:v.count},'done',null,result)
  }
 
@@ -757,6 +773,7 @@ async function nAction(c,path){
  if(op==='intent'){
   if(calls.some(x=>x.attempt===b.attempt))return out({ok:true,dispatch:false,reason:'已登记，禁止重复委派。查询 state'},409);
   check(b.attempt===calls.length&&b.attempt<=spec.rework&&(!a||a.reviewed&&s.nextShot&&!s.approved),'不允许重复委派或超限返工',409);
+  check(now-s.submitted<7*day,'素材保留期已过，禁止新委派',410);
   const n=s.nextShot||0,seconds=n?shots[n-1].seconds:spec.duration;
   const dispatchKey=n?code+'-R'+b.attempt+'-S'+n:code;
   calls.push({attempt:b.attempt,n,seconds,dispatchKey,intentAt:now});
@@ -768,6 +785,8 @@ async function nAction(c,path){
   const field=op==='receipt'?'taskId':'videoId',value=refID(b[field]);
   if(a[field]===value)return out({ok:true,existing:true,dispatch:false});
   check(!a[field]&&(field==='taskId'||!!a.taskId)&&!calls.some(x=>x!==a&&(x.taskId===value||x.videoId===value)),'回执冲突',409);
+  const past=await first("SELECT 1 AS used FROM sqlite_master WHERE type='table' AND name='jobs'");
+  if(past)check(!await first('SELECT 1 AS used FROM jobs WHERE provider_job_id=? LIMIT 1',value),'不可重复使用旧订单回执',409);
   const common=await first("SELECT 1 AS used FROM v5_orders o,json_each(o.state,'$.attempts') t WHERE o.id!=? AND (json_extract(t.value,'$.taskId')=? OR json_extract(t.value,'$.videoId')=?) LIMIT 1",row.id,value,value);
   check(!common,'已有订单使用此回执',409);
   a[field]=value;a[field+'At']=now;
