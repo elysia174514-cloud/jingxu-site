@@ -53,19 +53,21 @@ function refresh(){
  $('quote').hidden=!status5.cap;$('format').hidden=!!status5.cap;
  $('price').textContent=fees(base);
  $('breakdown').textContent='视频 '+fees(count*duration*8)+'，分析、配音及质检按每条 $0.50 暂估。含所选返工共预留 '+fees(hold)+'，平台按实际用量计费。保存草稿免费。';
- $('account').querySelector('span').textContent=status5.uid?'我的空间':'登录';
- $('server').textContent=status5.storage?'草稿素材保留 7 天 · 成片仅本人可见':'仅在本机预览 · '+(status5.reason||'正在连接');
+ $('account').querySelector('span').textContent=status5.guest?'开启同步':status5.uid?'我的空间':'登录';
+ $('server').textContent=status5.storage?(status5.guest?'临时草稿仅本浏览器可访问 · 创建账号可同步':'草稿素材保留 7 天 · 成片仅本人可见'):'仅在本机预览 · '+(status5.reason||'正在连接');
  let reason=!status5.enabled?status5.reason:status5.pilot&&count>1?'首单验收仅支持单条':status5.budget<hold||status5.credits<credits?'可用预算或视频额度不足':'';
  const ready=!missing&&$('auth').checked;
  $('go').disabled=busy||!ready||!!reason||!status5.enabled;
  $('go').querySelector('span').textContent=count>1?'生成 '+count+' 条视频':'生成视频';
  $('save').disabled=busy||!ready||!status5.storage;
- $('availability').textContent=(reason?reason+' · ':status5.enabled?'将预留 '+fees(hold)+' · ':'')+(missing?'还需 '+missing+' 份有效素材':!$('auth').checked?'请确认素材授权':!status5.uid?'登录后可保存草稿':reason?'可先保存草稿':'已就绪');
+ $('availability').textContent=(reason?reason+' · ':status5.enabled?'将预留 '+fees(hold)+' · ':'')+(missing?'还需 '+missing+' 份有效素材':!$('auth').checked?'请确认素材授权':!status5.uid?'可保存临时草稿，无需注册':reason?'可先保存草稿':'已就绪');
  $('reset').disabled=busy;
 }
 async function connect(){try{status5=await api('status')}catch{status5={reason:'未能连接云端'}}refresh()}
 function showLogin(){
- $('signed').hidden=!status5.uid;$('unsigned').hidden=!!status5.uid;
+ $('signed').hidden=!status5.uid||status5.guest;$('unsigned').hidden=!!status5.uid&&!status5.guest;
+ $('signupTip').textContent=status5.guest?'创建账号会保留当前草稿。登录已有账号会切换空间，当前临时草稿无法找回。':'创建一次账号，就能在电脑和手机上查看自己的素材与成片。';
+ if(status5.guest)switchForm(true);
  $('who').textContent='空间编号  '+(status5.uid||'');
  $('balance').textContent=status5.cap?'可预留预算 '+fees(status5.budget)+' / '+fees(status5.cap):'可以保存草稿，生成服务尚未连接。';
  $('loginError').textContent='';$('access').showModal()
@@ -80,7 +82,7 @@ function switchForm(join){
 }
 $('join').onclick=()=>switchForm(true);$('signin').onclick=()=>switchForm(false);
 $('login').onsubmit=async e=>{
- e.preventDefault();if(status5.uid)return;
+ e.preventDefault();if(status5.uid&&!status5.guest)return;
  const name=$('name').value.trim().normalize('NFKC').toLowerCase(),password=$('password').value;
  $('submit').disabled=true;$('loginError').textContent='';
  try{
@@ -181,10 +183,15 @@ function reset(){
 }
 $('reset').onclick=async()=>{if(!Object.keys(chosen).length&&!$('brief').value||await confirmChoice('重置创作台','只清空本页未保存的选择，云端任务会保留。','重置'))reset()};
 async function save(generate){
- if(busy)return;if(!status5.uid){pending=()=>save(generate);showLogin();return}
+ if(busy)return;if(generate&&(!status5.uid||status5.guest)){pending=()=>save(generate);showLogin();return}
  busy=true;refresh();$('make').querySelector('.layout').inert=true;$('presets').inert=true;$('auth').disabled=true;
  try{
   if(!previewData().authorized||sources.some(([k])=>!chosen[k]?.ready))throw Error('请检查素材并确认授权');
+  if(!status5.uid){
+   report('正在创建私有草稿空间…');
+   await api('device',{});await connect();
+   if(!status5.uid)throw Error('无法保存会话，请允许本站使用 Cookie');
+  }
   const spec=previewData(),q=quote();
   for(let i=0;i<sources.length;i++){
    const [role,label]=sources[i],f=chosen[role];report('正在核验并保存'+label+' · '+(i+1)+' / 3');
@@ -192,7 +199,7 @@ async function save(generate){
   }
   report('正在核对重复任务…');
   const res=await api('orders',{...spec,generate,maxHold:q.hold});
-  report('');$('saved').textContent='已保存';toast(res.existing?'同一任务已经存在，未重复提交':generate?'已进入制作队列':'已保存到我的任务 · 草稿保留 7 天');
+  report('');$('saved').textContent='已保存';toast(res.existing?'同一任务已经存在，未重复提交':generate?'已进入制作队列':'已保存到我的任务');
   location.hash='tasks';$('scope').value='';$('query').value='';await connect();await loadOrders()
  }catch(e){report(e.message,true)}
  finally{busy=false;$('make').querySelector('.layout').inert=false;$('presets').inert=false;$('auth').disabled=false;refresh()}
@@ -203,6 +210,7 @@ const title=s=>s.category+' · '+s.style+'  /  '+s.market+' · '+langName(s.lang
 const states={draft:'草稿',queued:'等待领取',running:'制作中',reconcile:'待核账',failed:'待处理',done:'已完成'};
 const date=ts=>new Date(ts).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
 function library(){
+ $('guestTip').hidden=!status5.guest;
  const area=$('items'),value=id=>$(id).value,f=value('scope'),q=value('query').trim().toLowerCase();
  const match=orders.filter(j=>{
   const s=j.spec;
@@ -266,6 +274,7 @@ $('items').onclick=async e=>{
  if(a==='pause'&&!await confirmChoice('暂停后续制作','已提交给平台的片段仍可能完成并计费。下个制作步骤将暂停。','暂停'))return;
  b.disabled=true;try{await api('orders/'+j.id+'/'+a,{});await loadOrders()}catch(e){toast(e.message)}finally{b.disabled=false}
 };
+$('syncNow').onclick=showLogin;
 $('new').onclick=()=>{if(!busy){reset();location.hash='make'}};
 $('reload').onclick=async()=>{await connect();await loadOrders()};
 $('langFilter').innerHTML='<option value="">全部语言</option>'+$('language').innerHTML;

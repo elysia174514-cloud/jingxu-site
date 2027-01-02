@@ -39,3 +39,4 @@ textarea{font-size:1rem;min-height:83px;margin:9px 0 13px}.line{display:block}.l
 @media(max-width:370px){#account i{display:none}.brand{font-size:.88rem}.settings select{padding-left:7px}.consent{align-items:flex-start}.small{font-size:.75rem}}
 
 #format{display:flex;justify-content:space-between;align-items:center;font-size:.875rem;margin-top:18px;color:var(--slate);padding-top:14px;border-top:1px solid var(--line)}#format b{font-weight:550}#save:disabled{color:#8494a7;background:#fff;border-color:#e0e6ee}
+#guestTip{font-size:.9rem;margin-bottom:15px;color:#3e5e82;background:#e6f3ff;border-radius:12px;padding:9px 15px}#guestTip button{color:#126cb1;font-weight:600}

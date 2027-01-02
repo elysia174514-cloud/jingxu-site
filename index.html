@@ -4,8 +4,8 @@
 <meta name="theme-color" content="#f5f8fc"><meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; base-uri 'none'; object-src 'none'; form-action 'self'">
 <title>全自动 AI 视频工坊</title>
-<link rel="icon" href="/studio-mark.svg"><link rel="stylesheet" href="/studio-v5.css?v=502">
-<script src="/studio-v5.js?v=502" defer></script></head>
+<link rel="icon" href="/studio-mark.svg"><link rel="stylesheet" href="/studio-v5.css?v=503">
+<script src="/studio-v5.js?v=503" defer></script></head>
 <body>
 <header><div class="wrap nav">
 <a class="brand" href="#make"><img width="34" height="34" src="/studio-mark.svg" alt="">全自动 AI 视频工坊</a>
@@ -51,7 +51,7 @@
 <section id="list" hidden>
 <div class="title"><h1 id="listTitle">我的任务</h1><button class="primary" id="new"><i data-ico="plus"></i>新建视频</button></div>
 <div class="filters"><input id="query" type="search" aria-label="搜索任务" placeholder="搜索任务、品类或制作要求"><select id="scope" aria-label="任务状态"><option value="">全部状态</option><option value="draft">草稿</option><option value="busy">制作中</option><option value="paused">已暂停</option><option value="failed">待处理</option><option value="done">已完成</option></select><select id="langFilter" aria-label="语言"></select><select id="secFilter" aria-label="时长"></select><select id="catFilter" aria-label="品类"></select><button id="reload" class="soft"><i data-ico="reset"></i>刷新</button></div>
-<div id="items"></div>
+<div id="guestTip" hidden>临时草稿仅限本浏览器访问，最多保留 7 天。<button class="bare" id="syncNow">创建账号同步</button></div><div id="items"></div>
 </section>
 <footer><span id="server"></span><a href="/history-v4">旧版任务记录</a><a href="https://runway.com/" target="_blank" rel="noopener noreferrer">Powered by Runway</a></footer>
 </main>
@@ -59,7 +59,7 @@
 <div class="label"><h2 id="accessTitle">我的空间</h2><button type="button" class="bare close" aria-label="关闭"><i data-ico="x"></i></button></div>
 <div id="signed" hidden><p>本机可以查看这个账号的私有草稿、制作进度和成片。</p><p id="who"></p><p id="balance"></p><button id="exit" type="button" class="plain">退出空间</button></div>
 <div id="unsigned">
-<p>创建一次账号，就能在电脑和手机上查看自己的素材与成片。</p>
+<p id="signupTip">创建一次账号，就能在电脑和手机上查看自己的素材与成片。</p>
 <div class="switch"><button id="signin" class="active" type="button">登录</button><button id="join" type="button">创建账号</button></div>
 <label>本站账号<input autocomplete="username" id="name" minlength="3" maxlength="50" required placeholder="自定义账号，至少 3 个字符"></label>
 <label>登录口令<input id="password" type="password" autocomplete="current-password" minlength="12" maxlength="128" required placeholder="至少 12 个字符"></label>

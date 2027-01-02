@@ -134,6 +134,7 @@ const token=()=>crypto.randomUUID().replaceAll('-','')+crypto.randomUUID().repla
 const binding='__Host-s5';
 const day=86400000,limit=15*1024*1024;
 const schema=[
+"CREATE TABLE IF NOT EXISTS v5_alias (login TEXT PRIMARY KEY, workspace TEXT UNIQUE)",
 "CREATE TABLE IF NOT EXISTS v5_user (uid TEXT PRIMARY KEY, proof TEXT NOT NULL, created INTEGER NOT NULL)",
 "CREATE TABLE IF NOT EXISTS v5_sessions (k TEXT PRIMARY KEY, uid TEXT NOT NULL, expires INTEGER NOT NULL)",
 "CREATE TABLE IF NOT EXISTS v5_rate (k TEXT PRIMARY KEY,n INTEGER NOT NULL, expires INTEGER NOT NULL)",
@@ -225,36 +226,48 @@ async function handle({request:r,env,waitUntil}){
  const session=sid&&await sha('session:'+sid);
  const uid=!node&&session&&(await first('SELECT uid FROM v5_sessions WHERE k=? AND expires>?',session,now))?.uid;
  const cookie=(v,age)=>({'Set-Cookie':binding+'='+v+'; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age='+age});
+ const guest=!!uid&&!(await first('SELECT uid FROM v5_user WHERE uid=?',uid))&&!(await first('SELECT login FROM v5_alias WHERE workspace=?',uid));
+ if(p==='device'&&post){
+   check(!uid,'已有私人会话，请刷新后再试',409);
+   await rate('device'+ip,6,day);await rate('slots',160,day);
+   const value=token(),deviceID=token();
+   await db.batch([sql('DELETE FROM v5_sessions WHERE expires<?',now),sql('DELETE FROM v5_rate WHERE expires<?',now),sql('INSERT INTO v5_sessions VALUES(?,?,?)',await sha('session:'+value),deviceID,now+7*day)]);
+   return out({ok:true},200,cookie(value,604800))
+ }
  if(p==='session'&&post){
   await rate('signin'+ip,24,900000);
   const b=await body(r);
   if(b.action==='logout'){if(session)await run('DELETE FROM v5_sessions WHERE k=?',session);return out({ok:true},200,cookie('',0))}
   check(HEX64.test(b.name)&&HEX64.test(b.proof),'请填写本站账号和口令');
   const id=await sha('v5:'+b.name),proof=await sha(id+':'+b.proof);
+  check(['register','login'].includes(b.action));
   if(b.action==='register'){
    await rate('join'+ip,4,day);await rate('registrations',80,day);
-   const change=await run('INSERT OR IGNORE INTO v5_user VALUES(?,?,?)',id,proof,now);
+   const batch=[sql('INSERT OR IGNORE INTO v5_user VALUES(?,?,?)',id,proof,now)];
+   if(guest)batch.push(sql('INSERT INTO v5_alias SELECT ?,? WHERE changes()=1',id,uid));
+   const [change]=await db.batch(batch);
    check(change.meta.changes,'账号已注册，请直接登录',409);
   }
   const u=await first('SELECT uid FROM v5_user WHERE uid=? AND proof=?',id,proof);
   check(u,'账号或口令有误',401);
-  const value=token();await db.batch([sql('DELETE FROM v5_sessions WHERE expires<?',now),sql('DELETE FROM v5_rate WHERE expires<?',now),sql('INSERT INTO v5_sessions VALUES(?,?,?)',await sha('session:'+value),id,now+30*day)]);
-  return out({uid:id.slice(0,24)},200,cookie(value,2592000))
+  const space=(await first('SELECT workspace FROM v5_alias WHERE login=?',id))?.workspace||id;
+  const value=token();await db.batch([sql('DELETE FROM v5_sessions WHERE expires<?',now),sql('DELETE FROM v5_rate WHERE expires<?',now),sql('INSERT INTO v5_sessions VALUES(?,?,?)',await sha('session:'+value),space,now+30*day)]);
+  if(guest&&session)await run('DELETE FROM v5_sessions WHERE k=?',session);return out({uid:space.slice(0,24)},200,cookie(value,2592000))
  }
  async function gate(user){
   const n=await first('SELECT * FROM v5_node WHERE id=1'),cfg=JSON.parse(n?.config||'{}');
-  const live=await liveOrdersEnabled(db),owner=!!user&&cfg.owner===user.slice(0,24);
+  const live=await liveOrdersEnabled(db),owner=!!user&&!guest&&cfg.owner===user.slice(0,24);
   const access=owner&&cfg.limit>0&&(live||cfg.pilot===true);
   let reason='';
   if(!env.STUDIO_NODE_SECRET||!n)reason='生成服务尚未连接';
   else if(now-n.at>120000)reason='云端执行器离线';
   else if(!cfg.ready)reason=cfg.reason||'生成接口未就绪';
-  else if(!user)reason='登录后可提交';
+  else if(!user||guest)reason='登录后可提交';
   else if(!access)reason='此空间尚未开通生成预算';
   else if(!cfg.credits)reason='视频额度不足';
   const spent=owner?await first("SELECT COALESCE(SUM(held),0) used,COALESCE(SUM(CASE WHEN status NOT IN ('done','failed') THEN credit ELSE 0 END),0) pending,COUNT(*) orders FROM v5_orders WHERE uid=? AND held>0",user):null;
   if(!reason&&!live&&spent?.orders)reason='私测订单已提交，等待验收';
-  return {version:5,storage:true,uid:user?user.slice(0,24):null,reason,enabled:!reason,pilot:!live,liveOrders:live,
+  return {version:5,storage:true,guest,uid:user?user.slice(0,24):null,reason,enabled:!reason,pilot:!live,liveOrders:live,
     budget:owner?Math.max(0,cfg.limit-spent.used):0,credits:owner?Math.max(0,cfg.credits-spent.pending):0,
     nodeReady:!!n&&now-n.at<=120000&&cfg.ready,pending:spent?.pending||0,cap:owner?cfg.limit:0};
  }
@@ -290,6 +303,7 @@ async function handle({request:r,env,waitUntil}){
    return out({orders:rows.results.map(visible)})
   }
   if(p==='orders'&&post){
+   await rate('draft'+uid,40,day);
    const b=await body(r),spec=clean(b),priceInfo=price(spec.duration,spec.rework);
    const records=[];
    for(let i=1;i<=spec.count;i++){
