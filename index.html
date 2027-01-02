@@ -4,8 +4,8 @@
 <meta name="theme-color" content="#f5f8fc"><meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; base-uri 'none'; object-src 'none'; form-action 'self'">
 <title>全自动 AI 视频工坊</title>
-<link rel="icon" href="/studio-mark.svg"><link rel="stylesheet" href="/studio-v5.css?v=512">
-<script src="/studio-v5.js?v=512" defer></script></head>
+<link rel="icon" href="/studio-mark.svg"><link rel="stylesheet" href="/studio-v5.css?v=513">
+<script src="/studio-v5.js?v=513" defer></script></head>
 <body>
 <header><div class="wrap nav">
 <a class="brand" href="#make"><img width="34" height="34" src="/studio-mark.svg" alt="">全自动 AI 视频工坊</a>
@@ -18,7 +18,7 @@
 <div class="sheet">
 <div class="layout">
 <div class="compose">
-<div class="label"><h2>制作素材</h2><span class="small">每份不超过 15 MB</span></div>
+<div class="label"><h2>制作素材</h2><input id="zipFile" type="file" hidden accept=".zip,application/zip"><button class="bare" id="chooseZip" type="button">导入三素材 ZIP</button><span class="small">每份 ≤ 15 MB</span></div>
 <div id="slots"></div>
 <div id="evidence" hidden></div>
 <div class="label"><label for="brief">制作要求 <small>选填</small></label><span id="letters" class="small">0 / 650</span></div>

@@ -158,7 +158,7 @@ async function pick(role,file,silent=false){
   const video=role==='reference';
   if(!file.size||file.size>15728640)throw Error('文件为空或超过 15 MB');
   if(!(video?/^video\/(mp4|quicktime|webm)$/:/^image\/(jpeg|webp|png)$/).test(file.type))throw Error(video?'请上传 MP4、MOV 或 WebM 视频':'请上传 JPG、PNG 或 WebP 图片');
-  release(role);report('');
+  if(!silent)$('auth').checked=false;release(role);report('');
   const f={file,url:URL.createObjectURL(file)};chosen[role]=f;slots();refresh();
   const el=video?document.createElement('video'):new Image();el.muted=true;el.playsInline=true;el.preload='auto';
   const loaded=waitMedia(el,video?'loadeddata':'load');el.src=f.url;await loaded;
@@ -214,7 +214,7 @@ async function save(generate){
  try{
   if(!previewData().authorized||sources.some(([k])=>!chosen[k]?.ready))throw Error('请检查素材并确认授权');
   if(!status5.uid){
-   report('正在创建私有草稿空间…');
+   report('正在建立私人会话…');
    await api('device',{});await connect();
    if(!status5.uid)throw Error('无法保存会话，请允许本站使用 Cookie');
   }
@@ -350,3 +350,49 @@ async function nav(){
 window.addEventListener('hashchange',nav);presets();slots();refresh();nav();
 setInterval(async()=>{if(document.hidden||busy)return;await connect();if(!document.querySelector('dialog[open]')&&section!=='make'){loadingList=true;try{await loadOrders()}finally{loadingList=false}}},20000);
 
+
+// Extract only the three numbered media under inputs/. No local paths or extra files are sent.
+async function readInputBundle(file){
+ const invalid=()=>{throw Error('请用未修改的三素材压缩包，或分别选择 MP4 与两张图片。')};
+ if(!file||file.size<22||file.size>48*1024*1024)invalid();
+ const ab=await file.arrayBuffer(),view=new DataView(ab),u=i=>view.getUint32(i,true),w=i=>view.getUint16(i,true);
+ let e=ab.byteLength-22;
+ for(;e>=Math.max(0,ab.byteLength-65557)&&u(e)!==0x06054b50;e--){}
+ if(e<0||u(e)!==0x06054b50||w(e+10)>60||u(e+4)!==0||w(e+8)!==w(e+10)||e+22+w(e+20)!==file.size)invalid();
+ const files={};let at=u(e+16);
+ for(let i=0;i<w(e+10);i++){
+  if(at+46>e||u(at)!==0x02014b50)invalid();
+  const size=u(at+24),length=u(at+20),pos=u(at+42),zip=w(at+10),flags=w(at+8);
+  const name=new TextDecoder().decode(ab.slice(at+46,at+46+w(at+28)));
+  at+=46+w(at+28)+w(at+30)+w(at+32);
+  const key=/^inputs\/01-[\w-]+\.(jpg|jpeg|png)$/i.test(name)?'product':/^inputs\/02-[\w-]+\.(jpg|jpeg|png)$/i.test(name)?'model':/^inputs\/03-[\w-]+\.mp4$/i.test(name)?'reference':null;
+  if(!key)continue;
+  if(files[key]||flags&1||![0,8].includes(zip)||pos+30>e||u(pos)!==0x04034b50||size>15728640||!size)invalid();
+  const offset=pos+30+w(pos+26)+w(pos+28);
+  if(offset+length>e)invalid();
+  const data=file.slice(offset,offset+length);
+  const reader=(zip===8?data.stream().pipeThrough(new DecompressionStream('deflate-raw')):data.stream()).getReader();
+  let total=0;const chunks=[];
+  for(;;){
+   const {done,value}=await reader.read();if(done)break;
+   total+=value.length;if(total>size){await reader.cancel();invalid()}chunks.push(value)
+  }
+  if(total!==size)invalid();
+  files[key]=new File(chunks,name.slice(7),{type:key==='reference'?'video/mp4':name.toLowerCase().endsWith('.png')?'image/png':'image/jpeg'})
+ }
+ if(Object.keys(files).length!==3)invalid();
+ return files
+}
+$('chooseZip').onclick=()=>{if(!busy)$('zipFile').click()};
+$('zipFile').onchange=async()=>{
+ const file=$('zipFile').files[0];$('zipFile').value='';if(!file||busy)return;
+ if(Object.keys(chosen).length&&!await confirmChoice('载入三份素材','替换本页已选择的素材，保留制作参数。','载入'))return;
+ busy=true;$('auth').checked=false;$('auth').disabled=true;refresh();
+ try{
+  report('正在本机读取压缩包，尚未上传…');
+  const files=await readInputBundle(file);
+  for(const k of ['reference','product','model'])await pick(k,files[k],true);
+  report('已在本机载入三份素材。确认授权后即可提交。')
+ }catch{report('无法读取此压缩包，请解压后分别选择三份原文件。',true)}
+ finally{busy=false;$('auth').disabled=false;refresh()}
+};
