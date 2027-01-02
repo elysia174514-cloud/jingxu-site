@@ -214,6 +214,9 @@ async function handle({request:r,env,waitUntil}){
   const row=await first('INSERT INTO v5_rate(k,n,expires) VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=n+1 RETURNING n',k+end,end);
   check(row.n<=max,'请求太频繁，请稍后再试',429);
  };
+ const c={r,env,db,url,now,sql,first,run,post,get,rate};
+ if(url.pathname.startsWith(netRoot))return nWorker(c);
+ if(get&&p==='connection')return out(await nInfo(c));
  const node=p.startsWith('node/');
  if(node){
   const secret=env.STUDIO_NODE_SECRET,provided=r.headers.get('Authorization')||'';
@@ -244,9 +247,9 @@ async function handle({request:r,env,waitUntil}){
   if(b.action==='register'){
    await rate('join'+ip,4,day);await rate('registrations',80,day);
    const batch=[sql('INSERT OR IGNORE INTO v5_user VALUES(?,?,?)',id,proof,now)];
-   if(guest)batch.push(sql('INSERT INTO v5_alias SELECT ?,? WHERE changes()=1',id,uid));
-   const [change]=await db.batch(batch);
-   check(change.meta.changes,'账号已注册，请直接登录',409);
+   if(guest)batch.push(sql('INSERT OR IGNORE INTO v5_alias SELECT ?,? WHERE EXISTS (SELECT 1 FROM v5_user WHERE uid=? AND proof=? AND created=?)',id,uid,id,proof,now));
+   const [change,linked]=await db.batch(batch);
+   check(change.meta.changes,'账号已注册，请直接登录',409);check(!guest||linked.meta.changes,'空间已变更，请重新登录',409);
   }
   const u=await first('SELECT uid FROM v5_user WHERE uid=? AND proof=?',id,proof);
   check(u,'账号或口令有误',401);
@@ -407,7 +410,7 @@ async function handle({request:r,env,waitUntil}){
  check(post,'请求方式错误',405);
  if(op==='pulse'){
   const res=await first("UPDATE v5_orders SET until_ms=? WHERE id=? AND lease=? AND status='running' RETURNING pause",now+240000,id,lease);
-  check(res,'租约失效',409);return out({pause:!!res.pause})
+  check(res,'租约失效',409);await run('UPDATE v5_node SET at=? WHERE id=1',now);return out({pause:!!res.pause})
  }
  const version=Number(r.headers.get('X-Version'));
  check(version===row.version,'进度已更新',409);
@@ -443,3 +446,67 @@ async function handle({request:r,env,waitUntil}){
  check(false,'接口不存在',404)
 }
 
+
+
+// Network production is never activated by a browser or by a generic heartbeat.
+const netRoot='/api/worker/network/', NET='jx-muse-1', netTime=12*60000;
+const liveProtocol=false;
+const orderCode=id=>'JX-'+id.replaceAll('-','').toUpperCase();
+const packKey=async s=>sha('JX-private-v1|'+roles.map(k=>s[k]).join('|'));
+const singlePack='07da0aceada2d28d0f7f410fbda78b70aa8847d03af3f52717773990b31d54b6';
+const allowPack=async s=>await sha(await packKey(s))===singlePack;
+const mediaRoot=(row,h)=>key(row.uid,'network/'+row.id+'/'+h);
+const nAuth=async(db,env,r)=>{
+ const presented=r.headers.get('x-worker-key');
+ if(!env.WORKER_KEY||!presented||presented.length>512)return false;
+ const pair=await db.prepare("SELECT key_hmac,legacy_enabled FROM worker_auth WHERE id=1").first();
+ if(!pair||pair.legacy_enabled!==0||!HEX64.test(pair.key_hmac))return false;
+ const enc=s=>new TextEncoder().encode(s);
+ const verify=await crypto.subtle.importKey('raw',enc(env.WORKER_KEY),{name:'HMAC',hash:'SHA-256'},false,['verify']);
+ return crypto.subtle.verify('HMAC',verify,Uint8Array.from(pair.key_hmac.match(/../g),h=>parseInt(h,16)),enc(presented))
+};
+async function nInfo({first,env,now,db}){
+ const n=await first("SELECT * FROM v5_node WHERE id=2"),cfg=JSON.parse(n?.config||'{}');
+ const live=await liveOrdersEnabled(db);
+ const recent=!!n&&now-n.at>=0&&now-n.at<=netTime;
+ const eligible=!!cfg.paired&&!!cfg.storage&&!!cfg.jobs&&recent&&now-cfg.poll<=netTime&&liveProtocol&&env.JX_STOP!=='1';
+ // A separate public service approval is required. A private pair is not a public API.
+ const publicScope=live&&env.JX_PUBLIC_SERVICE==='approved'&&cfg.public===true&&!!env.JX_PUBLIC_DAILY&&Number.isSafeInteger(+env.JX_PUBLIC_DAILY)&&+env.JX_PUBLIC_DAILY>0;
+ const used=await first("SELECT 1 AS taken FROM v5_orders WHERE json_extract(spec,'$.reservation')='first-private-v1' LIMIT 1");
+ let reason=env.JX_STOP==='1'?'协作已暂停':!n?'等待安全连接器验证':!cfg.paired?'协作连接待验证':!cfg.storage?'云端存储尚未通过读写检查':!recent?'协作端未按时检查队列':!liveProtocol||!cfg.jobs?'自动领取暂未开启':!publicScope&&used?'私人首单已提交，请在原设备查看':'';
+ return {protocol:NET,transport:!!cfg.paired,storage:!!cfg.storage,storageType:isKV(env.BUCKET)?'KV':'R2',checkedAt:n?.at||null,
+  polledAt:cfg.poll||null,intervalSec:cfg.intervalSec||null,publicOrders:!!publicScope&&eligible,privateOrders:eligible&&!used,
+  liveOrders:live,reason,serverTime:now}
+}
+async function nWorker(c){
+ const {r,env,db,url,now,sql,first,run,post,get}=c;
+ check(await nAuth(db,env,r),'需要原站已配对的执行端',401);
+ const path=url.pathname.slice(netRoot.length);
+ if(path==='help'&&get)return out(contract());
+ if(['check','poll','stop'].includes(path)&&post){
+  const b=await body(r);
+  const poll=path==='poll';
+  if(poll)check(b.protocol===NET&&b.official===true&&b.noPurchase===true&&b.automatic===true,'请确认正式协作、自动领取和禁止付款',422);
+  const previous=await first('SELECT * FROM v5_node WHERE id=2');
+  const old=JSON.parse(previous?.config||'{}');
+  let tested=old.tested||0,storage=old.storage===true;
+  if(path!=='stop'&&(!storage||now-tested>20*60000)){
+   const random=crypto.getRandomValues(new Uint8Array(256)),k='studio5/check/'+crypto.randomUUID();
+   try{
+    if(isKV(env.BUCKET))await env.BUCKET.put(k,random,{expirationTtl:120});
+    else await storePut(env,k,random,'application/octet-stream');
+    const read=await storeGet(env,k);storage=!!read&&await shaBuf(read)===await shaBuf(random);tested=now
+   }catch{storage=false}
+   finally{if(!isKV(env.BUCKET))await storeDel(env,k)}
+  }
+  const cfg={paired:true,storage,tested,intervalSec:poll?one(b.intervalSec,[480,600,900]):old.intervalSec||null,
+   jobs:poll?!!liveProtocol:path==='stop'?false:!!old.jobs,public:poll?b.publicServiceAuthorized===true:!!old.public,poll:poll?now:old.poll||null};
+  await run("INSERT OR REPLACE INTO v5_node VALUES(2,?,?)",now,JSON.stringify(cfg));
+  const status=await nInfo(c);
+  if(!poll||!liveProtocol||!storage||env.JX_STOP==='1')return out({ok:true,order:null,...status});
+  return nPoll(c,status)
+ }
+ return nAction(c,path)
+}
+function contract(){return {protocol:NET,preflightOnly:true,check:"POST check {}. No orders until the full protocol is deployed."}}
+function nAction(){check(false,'暂未启用',404)}
