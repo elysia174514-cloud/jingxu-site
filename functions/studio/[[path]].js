@@ -134,6 +134,7 @@ const token=()=>crypto.randomUUID().replaceAll('-','')+crypto.randomUUID().repla
 const binding='__Host-s5';
 const day=86400000,limit=15*1024*1024;
 const schema=[
+"CREATE TABLE IF NOT EXISTS v5_invite (slot TEXT PRIMARY KEY, uid TEXT, session TEXT, revoked INTEGER DEFAULT 0)",
 "CREATE TABLE IF NOT EXISTS v5_click(uid TEXT,nonce TEXT,at INTEGER,PRIMARY KEY(uid,nonce))",
 "CREATE TABLE IF NOT EXISTS v5_observed(id TEXT PRIMARY KEY,canplay INTEGER,played INTEGER,verified INTEGER,again INTEGER)",
 "CREATE TABLE IF NOT EXISTS v5_alias (login TEXT PRIMARY KEY, workspace TEXT UNIQUE)",
@@ -204,6 +205,31 @@ export async function onRequest(ctx){
   return out({error:'服务端暂时无法处理。请刷新任务记录确认状态，切勿重复付款。'},503)
  }
 }
+// One production grant and one non-ordering acceptance check. Only digests are deployed.
+const inviteSlot='private-second-v1', auditSlot='access-check-v1';
+const inviteUntil=Date.parse('2027-01-09T06:00:00Z');
+const invitations=[
+ {slot:inviteSlot,invite:'2f2df620ec04adf2c300a0a7ec3c4048376632d94a8e2c8f354e628d8e51a4e9',revoke:'b329e23eaf5f29eb85dc7168ba80042f51f6d81ff266d4ed7a2cf5224df2019a'},
+ {slot:auditSlot,invite:'1f9c23f1feb097345291c0a51cd500ac9ebff9805d1a7f596d94d931c030c138',revoke:'3e8006616119cacb8bcf14e594504b5d1457a89ec7d869e8e737c7d2eb8748f3'}
+];
+async function invitation(c,uid,session,p,ip){
+ const {now,r,run,rate,url}=c;
+ check(url.origin==='https://jingxu-site.pages.dev','请在正式站点打开邀请',403);
+ await rate('invite'+ip,24,900000);
+ const b=await body(r,256);
+ check(typeof b.token==='string'&&HEX64.test(b.token),'邀请无效',403);
+ const digest=await sha(p+':'+b.token),entry=invitations.find(i=>i[p]===digest);
+ check(entry,'邀请无效',403);
+ if(p==='revoke'){
+  await run('INSERT INTO v5_invite(slot,revoked) VALUES(?,1) ON CONFLICT(slot) DO UPDATE SET revoked=1',entry.slot);
+  return out({revoked:true})
+ }
+ check(uid&&session,'请允许此网站保存 Cookie 后重新打开邀请',401);
+ check(now<inviteUntil,'邀请已到期',410);
+ const change=await run('INSERT OR IGNORE INTO v5_invite(slot,uid,session) SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM v5_sessions WHERE k=? AND uid=? AND expires>?)',entry.slot,uid,session,session,uid,now);
+ check(change.meta.changes===1,'邀请已使用或已撤销。已授权的浏览器请直接打开首页。',409);
+ return out({ok:true})
+}
 async function handle({request:r,env,waitUntil}){
  const url=new URL(r.url),p=url.pathname.replace(/^\/studio\/?/,'').replace(/\/$/,''),db=env.DB,now=Date.now();
  const post=r.method==='POST',get=r.method==='GET';
@@ -234,6 +260,7 @@ async function handle({request:r,env,waitUntil}){
  const uid=!node&&session&&(await first('SELECT uid FROM v5_sessions WHERE k=? AND expires>?',session,now))?.uid;
  const cookie=(v,age)=>({'Set-Cookie':binding+'='+v+'; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age='+age});
  const guest=!!uid&&!(await first('SELECT uid FROM v5_user WHERE uid=?',uid))&&!(await first('SELECT login FROM v5_alias WHERE workspace=?',uid));
+ if(post&&(p==='invite'||p==='revoke'))return invitation(c,uid,session,p,ip);
  if(p==='device'&&post){
    check(!uid,'已有私人会话，请刷新后再试',409);
    await rate('device'+ip,6,day);await rate('slots',160,day);
@@ -278,7 +305,20 @@ async function handle({request:r,env,waitUntil}){
     budget:owner?Math.max(0,cfg.limit-spent.used):0,credits:owner?Math.max(0,cfg.credits-spent.pending):0,
     nodeReady:!!n&&now-n.at<=120000&&cfg.ready,pending:spent?.pending||0,cap:owner?cfg.limit:0};
  }
- if(get&&p==='status')return out({...await gate(uid),network:await nInfo(c)});
+ if(uid&&(p==='status'||p==='orders'&&post)){
+  c.session=session;
+  c.grant=await first('SELECT slot,revoked FROM v5_invite WHERE uid=? AND session=? ORDER BY slot DESC LIMIT 1',uid,session);
+ }
+ if(get&&p==='status'){
+  const network=await nInfo(c);
+  if(c.grant){
+   const used=await first('SELECT 1 FROM v5_orders WHERE '+secondSQL);
+   network.invitation=true;
+   network.reason=c.grant.revoked?'邀请已撤销':c.grant.slot===auditSlot?'入口验证通过，仅检查权限，不能生成':used?'已提交，请在我的任务查看':now>=inviteUntil?'邀请已到期':network.active?'':network.reason||'自动领取尚未就绪';
+   network.privateOrders=!network.reason;
+  }
+  return out({...await gate(uid),network})
+ }
  if(post&&p==='eligible'){
    const b=await body(r,256);
    check(HEX64.test(b.digest));return out({matched:await sha(b.digest)===singlePack})
@@ -562,19 +602,35 @@ const refID=s=>{check(typeof s==='string'&&/^[a-z0-9][a-z0-9_.:-]{5,159}$/i.test
 const timeline=(s,name,at)=>{s.events=[...(s.events||[]),{name,at}].slice(-60);s.phase=name};
 const netTag="json_extract(spec,'$.channel')='jx-muse-1'";
 const slotSQL="json_extract(spec,'$.reservation')='first-private-v1'";
+const secondSQL="json_extract(spec,'$.reservation')='"+inviteSlot+"'";
 async function acceptNetwork(c,uid,spec,b){
  const {now,first,run,sql,db,rate}=c, info=await nInfo(c);
  check(b.networkConsent===true,'请确认授权本次协作制作',403);
  const single=await allowPack(spec);
- const slot=single?'first-private-v1':null;
- check(single||info.publicOrders,'仅限已授权的验收素材。访客生成尚未开放',403);
+ const invited=!!c.grant;
+ if(invited){
+  check(c.grant.slot===inviteSlot&&!c.grant.revoked,'当前邀请不可提交',403);
+  check(!single,'请使用新素材，首单已完成',409);
+  check(spec.duration===15&&spec.count===1&&spec.rework===0,'本次限 15 秒、1 条、关闭自动返工',422);
+ }
+ const slot=invited?inviteSlot:single?'first-private-v1':null;
+ check(invited||single||info.publicOrders,'仅限已授权的验收素材。访客生成尚未开放',403);
  if(single)check(spec.market==='JP'&&spec.language==='ja'&&spec.duration===15&&spec.count===1&&spec.category==='男装'&&spec.platform==='TikTok Shop','首单请用日本、日语、男装、15 秒、TikTok Shop、1 条',422);
  const existing=single?await first("SELECT * FROM v5_orders WHERE "+slotSQL):null;
  if(existing){
   check(existing.uid===uid,'已提交过此私测，请在原设备查看',409);
   return out({accepted:0,existing:true,ids:[existing.id],codes:[orderCode(existing.id)]})
  }
- check(single?info.privateOrders:info.publicOrders,info.reason||'自动领取尚未就绪',409);
+ if(invited){
+  const prior=await first('SELECT uid,fingerprint,id FROM v5_orders WHERE '+secondSQL);
+  if(prior){
+   const fingerprint=await sha(uid+JSON.stringify({...spec,variant:1,channel:NET,reservation:slot,count:undefined,rework:undefined}));
+   check(prior.uid===uid&&prior.fingerprint===fingerprint,'本次名额已使用，请查看我的任务',409);
+   return out({accepted:0,existing:true,ids:[prior.id],codes:[orderCode(prior.id)]})
+  }
+  check(now<inviteUntil,'邀请已到期',410)
+ }
+ check(invited?info.active:single?info.privateOrders:info.publicOrders,info.reason||'自动领取尚未就绪',409);
  await rate('submissions'+uid,8,day);
  const started=await first("SELECT at FROM v5_click WHERE uid=? AND nonce=? AND at>?",uid,String(b.click||''),now-1800000);
  check(started,'提交已过期，请重新点击生成',409);
@@ -591,11 +647,12 @@ async function acceptNetwork(c,uid,spec,b){
   planned.push({s,fingerprint,state,id:crypto.randomUUID()})
  }
  const dayStart=Math.floor(now/day)*day;
- const cap=single?1:+c.env.JX_PUBLIC_DAILY;
+ const cap=slot?1:+c.env.JX_PUBLIC_DAILY;
+ const grantGuard="NOT EXISTS(SELECT 1 FROM v5_orders WHERE "+secondSQL+") AND EXISTS(SELECT 1 FROM v5_invite i JOIN v5_sessions s ON s.k=i.session AND s.uid=i.uid WHERE i.slot=? AND i.uid=? AND i.session=? AND i.revoked=0 AND s.expires>? AND ?<?)";
  const batch=planned.map(({s,fingerprint,state,id})=>sql("INSERT OR IGNORE INTO v5_orders(id,uid,fingerprint,spec,created,updated,status,stage,state) SELECT ?,?,?,?,?,?,'queued',?,? WHERE "+
-  (single?"NOT EXISTS(SELECT 1 FROM v5_orders WHERE "+slotSQL+")":"(SELECT COUNT(*) FROM v5_orders WHERE "+netTag+" AND created>=?) < ? AND EXISTS (SELECT 1 FROM v5_node WHERE id=2 AND json_extract(config,'$.public')=1)")+
+  (invited?grantGuard:single?"NOT EXISTS(SELECT 1 FROM v5_orders WHERE "+slotSQL+")":"(SELECT COUNT(*) FROM v5_orders WHERE "+netTag+" AND created>=?) < ? AND EXISTS (SELECT 1 FROM v5_node WHERE id=2 AND json_extract(config,'$.public')=1)")+
   " AND EXISTS (SELECT 1 FROM v5_node WHERE id=2 AND at>=? AND json_extract(config,'$.jobs')=1 AND json_extract(config,'$.storage')=1)",
-  id,uid,fingerprint,JSON.stringify(s),now,now,state.phase,JSON.stringify(state),...(single?[]:[dayStart,cap]),now-netTime));
+  id,uid,fingerprint,JSON.stringify(s),now,now,state.phase,JSON.stringify(state),...(invited?[slot,uid,c.session,Date.now(),Date.now(),inviteUntil]:single?[]:[dayStart,cap]),now-netTime));
  const changed=await db.batch(batch);
  const accepted=changed.reduce((n,x)=>n+Number(x.meta.changes),0);
  const ids=[];
@@ -620,7 +677,7 @@ function contextFor(row){
 }
 async function nPoll(c,info){
  const {first,now}=c;
- const filter=info.publicOrders?netTag:slotSQL;
+ const filter=info.publicOrders?netTag:'('+slotSQL+' OR '+secondSQL+')';
  const row=await first("UPDATE v5_orders SET status='running',stage='已领取，正在分析素材',state=json_set(state,'$.picked',?,'$.events[#]',json_object('name','协作端已自动领取','at',?)),updated=?,until_ms=?,version=version+1,attempt=attempt+1 WHERE id=(SELECT id FROM v5_orders WHERE "+filter+" AND pause=0 AND status='queued' ORDER BY created LIMIT 1) AND NOT EXISTS (SELECT 1 FROM v5_orders WHERE "+netTag+" AND pause=0 AND status IN ('running','reconcile')) RETURNING *",now,now,now,now+420000);
  if(row)return out({ok:true,order:contextFor(row)});
  const active=await first("SELECT * FROM v5_orders WHERE "+filter+" AND pause=0 AND status IN ('running','reconcile') ORDER BY created LIMIT 1");
@@ -693,7 +750,7 @@ async function nAction(c,path){
  check(['running','reconcile'].includes(row.status),'任务未领取或已结束',409);
  const connection=await nInfo(c);
  const fresh=connection.active;
- const pilot=spec.reservation==='first-private-v1';
+ const pilot=spec.reservation==='first-private-v1'||spec.reservation===inviteSlot;
  // An authenticated callback may outlast the idle poll freshness window. Only a new intent needs a fresh poll.
  const config=JSON.parse((await first('SELECT config FROM v5_node WHERE id=2'))?.config||'{}');
  const returning=pilot&&!!a&&config.jobs&&!config.stopped&&env.JX_STOP!=='1'&&['raw','review','qc','finish'].includes(op);

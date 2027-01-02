@@ -64,9 +64,15 @@ async function checkInput(){
 function canSubmit(){
  const n=status5.network||{},s=previewData(),set=matchInput();
  if(!status5.storage)return status5.reason||'正在连接';
+ if(n.invitation){
+  if(!n.privateOrders)return n.reason||'暂不可提交';
+  if(s.duration!==15||s.count!==1||s.rework!==0)return '本次限 15 秒、1 条、关闭自动返工';
+  if(!set)return '';
+ }
  if(!n.publicOrders&&!n.privateOrders)return n.reason||'暂未开放接单';
  if(!set)return n.publicOrders?'':'私测仅接受指定的三份原文件';
  if(!['video/mp4'].includes(chosen.reference.file.type)||![chosen.model,chosen.product].every(o=>/^image\/(jpeg|png)$/.test(o.file.type)))return '生成支持 MP4 和 JPG、PNG 图片';
+ if(n.invitation)return '';
  if(!n.publicOrders){
   if(s.market!=='JP'||s.language!=='ja'||s.category!=='男装'||s.platform!=='TikTok Shop'||s.duration!==15||s.count!==1)return '首单请选择日本、日语、男装、15 秒、TikTok Shop、1 条';
   if(matchCode!==set||matchStatus===null)return $('auth').checked?'核对首单文件中…':'请确认授权后核对首单';
@@ -84,17 +90,24 @@ function refresh(){
  $('go').disabled=busy||!ready||!!reason;
  $('go').querySelector('span').textContent=count>1?'生成 '+count+' 条视频':'生成视频';
  $('save').disabled=busy||!ready||!status5.storage;
- $('availability').textContent=[reason||(!n.publicOrders?'私人首单 · 后台约每 8 分钟领取一次':'自动领取已连接'),missing?'还需 '+missing+' 份有效素材':!$('auth').checked?'请确认素材授权':reason?'可先保存草稿':'可提交'].join(' · ');
- if(ready&&!busy&&n.privateOrders&&!n.publicOrders)checkInput();
+ $('availability').textContent=[reason||(n.invitation?'私人邀请 · 15 秒 · 仅 1 条':!n.publicOrders?'私人首单 · 后台约每 8 分钟领取一次':'自动领取已连接'),missing?'还需 '+missing+' 份有效素材':!$('auth').checked?'请确认素材授权':reason?'可先保存草稿':'可提交'].join(' · ');
+ if(ready&&!busy&&!n.invitation&&n.privateOrders&&!n.publicOrders)checkInput();
  $('reset').disabled=busy;
 }
-async function connect(){try{status5=await api('status')}catch{status5={reason:'未能连接云端'}}refresh()}
+async function connect(){
+ try{
+  const next=await api('status');
+  if(next.network?.invitation&&!status5.network?.invitation)$('rework').value='0';
+  status5=next
+ }catch{status5={reason:'未能连接云端'}}
+ refresh()
+}
 function showLogin(){
  $('signed').hidden=!status5.uid||status5.guest;$('unsigned').hidden=!!status5.uid&&!status5.guest;
  $('signupTip').textContent=status5.guest?'创建账号会保留当前草稿。登录已有账号会切换空间，当前临时草稿无法找回。':'创建一次账号，就能在电脑和手机上查看自己的素材与成片。';
  if(status5.guest)switchForm(true);
  $('who').textContent='空间编号  '+(status5.uid||'');
- $('balance').textContent=status5.network?.publicOrders?'可提交制作':status5.network?.privateOrders?'仅开放指定私人首单':status5.network?.reason||'暂未开启接单';
+ $('balance').textContent=status5.network?.invitation?(status5.network.reason||'私人邀请 · 限 1 条'):status5.network?.publicOrders?'可提交制作':status5.network?.privateOrders?'仅开放指定私人首单':status5.network?.reason||'暂未开启接单';
  $('loginError').textContent='';$('access').showModal()
 }
 $('account').onclick=showLogin;
@@ -205,6 +218,7 @@ async function inspect(video,version){
 function reset(){
  sources.forEach(([role])=>release(role));
  fields.forEach(id=>{if(id==='brief')$(id).value='';else $(id).selectedIndex=0});
+ if(status5.network?.invitation)$('rework').value='0';
  $('auth').checked=false;$('saved').textContent='';duration=15;style=modes[0][0];slots();presets();refresh();report('')
 }
 $('reset').onclick=async()=>{if(!Object.keys(chosen).length&&!$('brief').value||await confirmChoice('重置创作台','只清空本页未保存的选择，云端任务会保留。','重置'))reset()};
@@ -341,6 +355,21 @@ $('catFilter').innerHTML='<option value="">全部品类</option>'+$('category').
 $('secFilter').innerHTML='<option value="">全部时长</option>'+times.map(t=>'<option value="'+t+'">'+t+' 秒</option>').join('');
 document.querySelectorAll('.filters input,.filters select').forEach(f=>f.oninput=library);
 async function nav(){
+ const link=location.hash.match(/^#(invite|revoke)=([a-f0-9]{64})$/);
+ if(link){
+  history.replaceState(null,'',location.pathname+'#make');
+  const revoke=link[1]==='revoke';
+  try{
+   const ok=await confirmChoice(revoke?'撤销私人邀请':'在此浏览器领取私人邀请',
+    revoke?'撤销后不能再用此邀请提交。已提交的任务不受影响。':'仅能领取一次，请使用自己的常用浏览器。领取不会提交订单。',revoke?'确认撤销':'仅领取');
+   if(ok){
+    if(!revoke&&!(await api('status')).uid)await api('device',{});
+    await api(link[1],{token:link[2]});
+    report(revoke?'已撤销邀请':'已领取，请在此浏览器操作。提交前不要退出或清除 Cookie。')
+   }
+  }catch(e){report(e.message,true)}
+ }
+
  section=['tasks','library'].includes(location.hash.slice(1))?location.hash.slice(1):'make';
  document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('active',a.hash==='#'+section));
  $('make').hidden=section!=='make';$('list').hidden=section==='make';$('scope').hidden=section==='library';$('listTitle').textContent=section==='tasks'?'我的任务':'成片库';
