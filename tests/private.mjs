@@ -41,6 +41,22 @@ const holder=cookie
 const session=sha('session:'+cookie.split('=')[1])
 d.prepare("INSERT INTO v5_invite SELECT 'private-second-v1',uid,k,0 FROM v5_sessions WHERE k=?").run(session)
 const status=async()=>(await visitor('status')).network
+const third=process.argv.includes('--third'),slot=third?'private-third-v1':'private-second-v1'
+const previousId=randomUUID(),previous=()=>d.prepare('SELECT * FROM v5_orders WHERE id=?').get(previousId)
+let priorClick,previousSnapshot
+if(third){
+ cookie=other
+ d.prepare("INSERT INTO v5_invite SELECT 'access-check-v3',uid,k,0 FROM v5_sessions WHERE k=?").run(sha('session:'+cookie.split('=')[1]))
+ const audit=await status()
+ assert(!audit.privateOrders&&!audit.publicOrders&&!audit.probe.claimed&&!audit.probe.consumed)
+ cookie=holder
+ d.prepare("INSERT INTO v5_orders(id,uid,fingerprint,spec,created,updated,status) SELECT ?,uid,'previous',?,2,2,'done' FROM v5_sessions WHERE k=?").run(previousId,JSON.stringify({reservation:'private-second-v1',channel:poll.protocol}),session)
+ previousSnapshot=previous()
+ assert(!(await status()).privateOrders)
+ priorClick=(await visitor('start',{})).click
+ d.prepare("INSERT INTO v5_invite SELECT ?,uid,k,0 FROM v5_sessions WHERE k=?").run(slot,session)
+ assert.equal((await net('poll',poll)).order,null)
+}
 assert((await status()).privateOrders)
 assert(!(await status()).publicOrders)
 const read=name=>Buffer.concat([name.endsWith('.mp4')?Buffer.from('0000ftypisom'):Buffer.from([255,216,255]),Buffer.from(name.repeat(8))])
@@ -51,6 +67,17 @@ for(let k of ['reference','product','model']){
  const res=await visitor('media',bytes,200,{},v?'video/mp4':'image/jpeg');assert.equal(res.hash,sha(bytes));spec[k]=res.hash
 }
 
+if(third){
+ for(const language of ['ja','vi','zh','id','tl'])await visitor('orders',{...spec,language,rework:0},422)
+ spec.language='en'
+ await visitor('orders',{...spec,click:priorClick,rework:0},409)
+ const clock=Date.now
+ Date.now=()=>Date.parse('2027-01-09T12:00:00Z')
+ d.prepare('UPDATE v5_sessions SET expires=? WHERE k=?').run(Date.now()+86400000,session)
+ assert.equal((await status()).reason,'邀请已到期')
+ await visitor('orders',{...spec,rework:0},410)
+ Date.now=clock
+}
 await visitor('orders',spec,422)
 await visitor('orders',{...spec,authorized:false},400)
 await visitor('orders',{...spec,model:spec.product},400)
@@ -66,18 +93,18 @@ await visitor('orders',spec,403)
 cookie=holder
 
 const oldBatch=env.DB.batch
-env.DB.batch=a=>{d.exec("UPDATE v5_invite SET revoked=1");return oldBatch(a)}
+env.DB.batch=a=>{d.prepare("UPDATE v5_invite SET revoked=1 WHERE slot=?").run(slot);return oldBatch(a)}
 await visitor('orders',spec,409)
-assert.equal((await visitor('orders')).orders.length,0)
+assert.equal((await visitor('orders')).orders.length,Number(third))
 env.DB.batch=oldBatch
-d.exec("UPDATE v5_invite SET revoked=0 WHERE slot='private-second-v1'")
+d.prepare("UPDATE v5_invite SET revoked=0 WHERE slot=?").run(slot)
 console.log('PASS cap, rework, consent, click, missing file, revocation race, non-holder')
 const [a,b]=await Promise.all([visitor('orders',spec),visitor('orders',spec)])
 assert.equal(a.accepted+b.accepted,1)
 assert.equal(a.ids[0],b.ids[0])
 assert.equal((await visitor('orders',spec)).accepted,0)
 await visitor('orders',{...spec,brief:'other'},409)
-assert.equal((await visitor('orders')).orders.length,1)
+assert.equal((await visitor('orders')).orders.length,1+Number(third))
 assert(!(await status()).privateOrders)
 
 const id=a.ids[0],code=a.codes[0],action=(op,...args)=>net(code+'/'+op,...args)
@@ -85,7 +112,7 @@ const row=()=>d.prepare('SELECT * FROM v5_orders WHERE id=?').get(id)
 const changed=(col,val)=>d.prepare('UPDATE v5_orders SET '+col+'=? WHERE id=?').run(val,id)
 const queued=row(),state=JSON.parse(queued.state),orderSpec=JSON.parse(queued.spec)
 assert.equal(code,'JX-'+id.replaceAll('-','').toUpperCase())
-const revoke=flag=>d.prepare('UPDATE v5_invite SET revoked=?').run(flag)
+const revoke=flag=>d.prepare('UPDATE v5_invite SET revoked=? WHERE slot=?').run(flag,slot)
 const expiry=at=>d.prepare('UPDATE v5_sessions SET expires=? WHERE k=?').run(at,session)
 revoke(1);await net('poll',poll,403);revoke(0)
 expiry(Date.now());await net('poll',poll,403);expiry(Date.now()+86400000)
@@ -103,7 +130,14 @@ const pickup=(await net('poll',poll)).order,auth=pickup.authorization
 assert.equal(auth.version,(await net('help')).privateAuthorizationVersion)
 assert(auth.verified&&auth.sessionBound&&auth.consent.adultModelAndRightsConfirmed&&auth.consent.privateCollaboration)
 assert.equal(auth.orderCode,code)
-assert.equal(auth.reservation,'private-second-v1')
+assert.equal(auth.reservation,slot)
+if(third){
+ assert.equal(auth.ttsPolicy.language,'en')
+ assert(auth.ttsPolicy.offline&&!auth.ttsPolicy.fallback)
+ assert.equal(auth.ttsPolicy.only,pickup.spec.ttsPolicy)
+ assert.match(auth.ttsPolicy.only,/Kitten Nano.*HF_HUB_OFFLINE=1/)
+ assert.deepEqual(previous(),previousSnapshot)
+}
 assert.equal(auth.inputHash,row().fingerprint)
 assert.deepEqual(auth.assetsSha256,{model:spec.model,product:spec.product,reference:spec.reference})
 assert.deepEqual(auth.budget,{orders:1,durationSec:15,maxAttempts:1,attemptsUsed:0})
@@ -144,6 +178,16 @@ assert.deepEqual(results.map(r=>r.status).sort(),[200,409])
 const grant=await results.find(r=>r.ok).json()
 assert(grant.dispatch&&grant.dispatchKey===code&&grant.authorization.verified)
 assert.equal(grant.authorization.budget.attemptsUsed,1)
+if(third){
+ assert.deepEqual(grant.authorization.ttsPolicy,auth.ttsPolicy)
+ assert.deepEqual(previous(),previousSnapshot)
+ const savedCookie=cookie
+ cookie=other
+ const probe=(await status()).probe
+ assert(probe.claimed&&probe.consumed&&probe.previousUsed)
+ cookie=savedCookie
+ console.log('PASS third slot, same-session completed second, old click denied, expiry, English-only offline voice')
+}
 assert.deepEqual(grant.authorization.delegation,{dispatchKey:code,attempt:0,shot:0,seconds:15})
 assert(!(await intent(409)).dispatch)
 changed('until_ms',0)
