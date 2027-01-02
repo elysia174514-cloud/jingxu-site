@@ -47,20 +47,45 @@ function previewData(){
  return {...Object.fromEntries(fields.map(id=>[id,$(id).value])),duration,style,count:+$('count').value,rework:+$('rework').value,authorized:$('auth').checked}
 }
 function quote(){const {count,rework}=previewData();return {count,base:count*(duration*8+50),hold:count*(duration*8+50+rework*50),credits:count*(duration*8+40*rework)}}
+let matchCode='',matchStatus=null;
+function matchInput(){
+ if(!sources.every(([k])=>chosen[k]?.ready))return '';
+ return sources.map(([k])=>chosen[k].hash).join('|')
+}
+async function checkInput(){
+ const hashes=matchInput();
+ if(!hashes||matchCode===hashes||!$('auth').checked)return;
+ matchCode=hashes;matchStatus=null;
+ try{
+  const answer=await api('eligible',{digest:await digest(enc('JX-private-v1|'+hashes))});
+  if(matchCode===hashes){matchStatus=answer.matched;refresh()}
+ }catch{matchCode='';report('未能核对首单，请稍后重新勾选授权。',true)}
+}
+function canSubmit(){
+ const n=status5.network||{},s=previewData(),set=matchInput();
+ if(!status5.storage)return status5.reason||'正在连接';
+ if(!n.publicOrders&&!n.privateOrders)return n.reason||'暂未开放接单';
+ if(!set)return n.publicOrders?'':'私测仅接受指定的三份原文件';
+ if(!['video/mp4'].includes(chosen.reference.file.type)||![chosen.model,chosen.product].every(o=>/^image\/(jpeg|png)$/.test(o.file.type)))return '生成支持 MP4 和 JPG、PNG 图片';
+ if(!n.publicOrders){
+  if(s.market!=='JP'||s.language!=='ja'||s.category!=='男装'||s.platform!=='TikTok Shop'||s.duration!==15||s.count!==1)return '首单请选择日本、日语、男装、15 秒、TikTok Shop、1 条';
+  if(matchCode!==set||matchStatus===null)return $('auth').checked?'核对首单文件中…':'请确认授权后核对首单';
+  if(!matchStatus)return '文件不匹配，请检查参考视频、商品图和模卡的顺序，使用未经压缩的原文件'
+ }
+ return ''
+}
 function refresh(){
  const {base,hold,credits,count}=quote(),missing=sources.filter(([role])=>!chosen[role]?.ready).length;
  $('letters').textContent=$('brief').value.length+' / 650';
- $('quote').hidden=!status5.cap;$('format').hidden=!!status5.cap;
- $('price').textContent=fees(base);
- $('breakdown').textContent='视频 '+fees(count*duration*8)+'，分析、配音及质检按每条 $0.50 暂估。含所选返工共预留 '+fees(hold)+'，平台按实际用量计费。保存草稿免费。';
+ $('quote').hidden=true;$('format').hidden=false;
  $('account').querySelector('span').textContent=status5.guest?'开启同步':status5.uid?'我的空间':'登录';
- $('server').textContent=status5.storage?(status5.guest?'临时草稿仅本浏览器可访问 · 创建账号可同步':'草稿素材保留 7 天 · 成片仅本人可见'):'仅在本机预览 · '+(status5.reason||'正在连接');
- let reason=!status5.enabled?status5.reason:status5.pilot&&count>1?'首单验收仅支持单条':status5.budget<hold||status5.credits<credits?'可用预算或视频额度不足':'';
- const ready=!missing&&$('auth').checked;
- $('go').disabled=busy||!ready||!!reason||!status5.enabled;
+ $('server').textContent=status5.storage?(status5.guest?'仅本浏览器可访问 · 可创建账号同步':'原素材保留 7 天 · 成片仅本人可见'):'仅在本机预览';
+ const n=status5.network||{},reason=canSubmit(),ready=!missing&&$('auth').checked;
+ $('go').disabled=busy||!ready||!!reason;
  $('go').querySelector('span').textContent=count>1?'生成 '+count+' 条视频':'生成视频';
  $('save').disabled=busy||!ready||!status5.storage;
- $('availability').textContent=(reason?reason+' · ':status5.enabled?'将预留 '+fees(hold)+' · ':'')+(missing?'还需 '+missing+' 份有效素材':!$('auth').checked?'请确认素材授权':!status5.uid?'可保存临时草稿，无需注册':reason?'可先保存草稿':'已就绪');
+ $('availability').textContent=[reason||(!n.publicOrders?'私人首单 · 后台约每 8 分钟领取一次':'自动领取已连接'),missing?'还需 '+missing+' 份有效素材':!$('auth').checked?'请确认素材授权':reason?'可先保存草稿':'可提交'].join(' · ');
+ if(ready&&!busy&&n.privateOrders&&!n.publicOrders)checkInput();
  $('reset').disabled=busy;
 }
 async function connect(){try{status5=await api('status')}catch{status5={reason:'未能连接云端'}}refresh()}
@@ -69,7 +94,7 @@ function showLogin(){
  $('signupTip').textContent=status5.guest?'创建账号会保留当前草稿。登录已有账号会切换空间，当前临时草稿无法找回。':'创建一次账号，就能在电脑和手机上查看自己的素材与成片。';
  if(status5.guest)switchForm(true);
  $('who').textContent='空间编号  '+(status5.uid||'');
- $('balance').textContent=status5.cap?'可预留预算 '+fees(status5.budget)+' / '+fees(status5.cap):'可以保存草稿，生成服务尚未连接。';
+ $('balance').textContent=status5.network?.publicOrders?'可提交制作':status5.network?.privateOrders?'仅开放指定私人首单':status5.network?.reason||'暂未开启接单';
  $('loginError').textContent='';$('access').showModal()
 }
 $('account').onclick=showLogin;
@@ -119,6 +144,7 @@ function slots(){
  }
 }
 function release(role){
+ matchCode='';matchStatus=null;
  const f=chosen[role];if(f)URL.revokeObjectURL(f.url);delete chosen[role];
  if(role==='reference'){workRevision++;$('evidence').hidden=true;$('evidence').innerHTML=''}
 }
@@ -183,7 +209,7 @@ function reset(){
 }
 $('reset').onclick=async()=>{if(!Object.keys(chosen).length&&!$('brief').value||await confirmChoice('重置创作台','只清空本页未保存的选择，云端任务会保留。','重置'))reset()};
 async function save(generate){
- if(busy)return;if(generate&&(!status5.uid||status5.guest)){pending=()=>save(generate);showLogin();return}
+ if(busy)return;if(generate&&canSubmit()){report(canSubmit(),true);return}const clicked=Date.now();
  busy=true;refresh();$('make').querySelector('.layout').inert=true;$('presets').inert=true;$('auth').disabled=true;
  try{
   if(!previewData().authorized||sources.some(([k])=>!chosen[k]?.ready))throw Error('请检查素材并确认授权');
@@ -192,14 +218,16 @@ async function save(generate){
    await api('device',{});await connect();
    if(!status5.uid)throw Error('无法保存会话，请允许本站使用 Cookie');
   }
-  const spec=previewData(),q=quote();
+  const spec=previewData(),start=generate?await api('start',{}):null;
   for(let i=0;i<sources.length;i++){
    const [role,label]=sources[i],f=chosen[role];report('正在核验并保存'+label+' · '+(i+1)+' / 3');
-   const r=await api('media',f.file,f.file.type);if(r.hash!==f.hash)throw Error('云端校验失败，请重传'+label);spec[role]=r.hash
+   if(f.savedTo===status5.uid&&f.expires>Date.now()+3600000){spec[role]=f.hash;continue}
+   const r=await api('media',f.file,f.file.type);if(r.hash!==f.hash)throw Error('云端校验失败，请重传'+label);spec[role]=r.hash;f.savedTo=status5.uid;f.expires=r.expires
   }
   report('正在核对重复任务…');
-  const res=await api('orders',{...spec,generate,maxHold:q.hold});
-  report('');$('saved').textContent='已保存';toast(res.existing?'同一任务已经存在，未重复提交':generate?'已进入制作队列':'已保存到我的任务');
+  const res=await api('orders',{...spec,generate,network:generate,networkConsent:generate&&spec.authorized,click:start?.click});
+  if(generate&&res.accepted)for(const id of res.ids)try{sessionStorage.setItem('jx-click-'+id,String(clicked))}catch{}
+  report('');$('saved').textContent='已保存';toast(res.partial?'部分任务因限额未提交，请查看列表':res.existing?'同一任务已经存在，未重复提交':generate?'已进入制作队列':'已保存到我的任务');
   location.hash='tasks';$('scope').value='';$('query').value='';await connect();await loadOrders()
  }catch(e){report(e.message,true)}
  finally{busy=false;$('make').querySelector('.layout').inert=false;$('presets').inert=false;$('auth').disabled=false;refresh()}
@@ -207,7 +235,7 @@ async function save(generate){
 $('save').onclick=()=>save(false);$('go').onclick=()=>save(true);
 const langName=code=>Array.from($('language').options).find(o=>o.value===code)?.text||code;
 const title=s=>s.category+' · '+s.style+'  /  '+s.market+' · '+langName(s.language)+' · '+s.duration+' 秒';
-const states={draft:'草稿',queued:'等待领取',running:'制作中',reconcile:'待核账',failed:'待处理',done:'已完成'};
+const states={draft:'草稿',queued:'等待领取',running:'制作中',reconcile:'核对委派回执中',failed:'待处理',done:'已完成'};
 const date=ts=>new Date(ts).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
 function library(){
  $('guestTip').hidden=!status5.guest;
@@ -223,15 +251,39 @@ function library(){
   area.querySelector('button').onclick=()=>status5.uid?location.hash='make':showLogin();return
  }
  const playing=Array.from(area.querySelectorAll('video')).filter(v=>!v.paused||v.currentTime>0);
- if(playing.length&&loadingList)return;
+ if(loadingList&&(playing.length||area.querySelector('a[data-busy]')))return;
  area.innerHTML=match.map(j=>{
   const s=j.spec,st=j.status,btn=(act,text,pri=false)=>'<button class="'+(pri?'primary':'plain')+'" data-act="'+act+'">'+text+'</button>';
-  return '<article class="entry" data-id="'+j.id+'"><div class="entrytitle"><h3>'+esc(title(s))+'</h3><span class="status '+st+'">'+(j.paused?'已请求暂停':states[st])+'</span></div><p>'+date(j.updated)+' · '+esc(s.platform)+' · 版本 '+s.variant+' · '+j.id.slice(0,8)+'</p>'+
-   (j.result?'<video controls playsinline preload="metadata" src="/studio/orders/'+j.id+'/play"></video>':'<div class="steps">'+esc(j.error||j.progress|| (st==='draft'?(s.brief||'已保存三份素材，尚未提交生成'):j.stage))+'</div>')+
+  return '<article class="entry" data-id="'+j.id+'"><div class="entrytitle"><h3>'+esc(title(s))+'</h3><span class="status '+st+'">'+(j.paused?'已请求暂停':states[st])+'</span></div><p>'+date(j.updated)+' · '+esc(s.platform)+' · 版本 '+s.variant+' · '+esc(j.code||j.id.slice(0,8))+'</p>'+
+   (j.result?'<video controls playsinline preload="auto" src="/studio/orders/'+j.id+'/play"></video>':'<div class="steps">'+esc(j.error||j.progress|| (st==='draft'?(s.brief||'已保存三份素材，尚未提交生成'):j.stage))+'</div>')+
    '<div class="buttons">'+(j.result?'<a class="download" href="/studio/orders/'+j.id+'/download" download>下载 MP4</a>':'')+
    (st==='draft'?btn('open','继续制作',true):btn('copy','做同款'))+btn('details','详情')+
    (['running','queued'].includes(st)?btn(j.paused?'resume':'pause',j.paused?'继续':'暂停'):'')+(st==='failed'&&j.retryable?btn('retry','恢复制作'):'')+(st==='draft'?btn('delete','删除草稿'):'')+'</div></article>'
  }).join('')
+ for(const card of area.querySelectorAll('article')){
+  const j=orders.find(x=>x.id===card.dataset.id),v=card.querySelector('video'),link=card.querySelector('a.download');
+  if(!v||!j?.result||!j.code)continue;
+  const observed=async kind=>{
+   if(j.observed?.[kind])return;
+   try{await api('orders/'+j.id+'/observed',{kind,sha:j.result.sha})}catch{}
+  };
+  const canplay=()=>{
+   observed('canplay');
+   try{const key='jx-click-'+j.id,t=Number(sessionStorage.getItem(key));
+    if(t>0&&!sessionStorage.getItem(key+'-ready')){sessionStorage.setItem(key+'-ready',String(Date.now()-t));toast('首次可播放 · 自点击起 '+((Date.now()-t)/1000).toFixed(1)+' 秒')}
+   }catch{}
+  };
+  if(v.readyState>=3)canplay();else v.addEventListener('canplay',canplay,{once:true});
+  v.addEventListener('playing',()=>observed(j.observed?.played?'again':'played'),{once:true});
+  link.onclick=async e=>{
+   e.preventDefault();if(link.dataset.busy)return;link.dataset.busy='1';link.textContent='核验中…';
+   try{
+    const r=await fetch(link.href,{cache:'no-store'});if(!r.ok)throw Error('成片还未同步，请稍后重试');
+    const data=await r.arrayBuffer();if(data.byteLength!==j.result.size||await digest(data)!==j.result.sha)throw Error('下载内容校验未通过，请重试');
+    const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type:'video/mp4'}));a.download=j.code+'.mp4';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);observed('verified');toast('下载文件与归档摘要一致')
+   }catch(err){toast(err.message)}finally{delete link.dataset.busy;link.textContent='下载 MP4'}
+  }
+ }
 }
 async function loadOrders(){
  if(section==='make'||$('detail').open)return;
@@ -250,7 +302,7 @@ async function restore(j,copy){
    try{
     const r=await fetch('/studio/media/'+s[key],{cache:'no-store'});if(!r.ok)throw Error();
     const b=await r.blob();await pick(key,new File([b],key,{type:b.type}),true);
-    if(chosen[key]?.hash!==s[key]){release(key);throw Error()}
+    if(chosen[key]?.hash!==s[key]){release(key);throw Error()}chosen[key].savedTo=status5.uid;chosen[key].expires=j.created+604800000
    }catch{missed.push(label)}
   }
   report(missed.length?missed.join('、')+'暂时无法读取。新草稿可稍等片刻重开，超过 7 天请重传。':copy?'已套用参考和参数，请选择新商品和模特。':'已恢复草稿，请核对授权。',!!missed.length)
@@ -259,10 +311,17 @@ async function restore(j,copy){
 function details(j){
  const s=j.spec;
  $('detailName').textContent=title(s);
- $('detailContent').innerHTML='<p>任务 '+esc(j.id)+'<br>'+date(j.created)+' · '+esc(j.stage)+(j.held?' · 预留 '+fees(j.held):'')+'</p><h3>制作要求</h3><p>'+esc(s.brief||'根据参考片与真实素材制作')+'</p>'+
-  (j.error?'<p>'+esc(j.error)+'</p>':'')+(j.plan?'<h3>内容分析</h3><p>'+esc(j.plan.hook)+'<br>'+esc(j.plan.evidence)+'</p>'+j.plan.shots.map((v,i)=>'<h3>'+i*5+'–'+(i+1)*5+' 秒 · '+esc(v.role)+'</h3><p>'+esc(v.action)+'<br>'+esc(v.line1)+' '+esc(v.line2)+'</p>').join(''):'')+
-  (j.receipts.length?'<h3>生成回执</h3><p>'+j.receipts.map(x=>esc(x.id)+' · '+x.seconds+' 秒').join('<br>')+'</p>':'')+
+ $('detailContent').innerHTML='<p>任务 '+esc(j.code||j.id)+'<br>'+date(j.created)+' · '+esc(j.stage)+(j.held?' · 预留 '+fees(j.held):'')+'</p><h3>制作要求</h3><p>'+esc(s.brief||'根据参考片与真实素材制作')+'</p>'+
+  (j.error?'<p>'+esc(j.error)+'</p>':'')+(j.plan?'<h3>内容分析</h3><p>'+esc(j.plan.hook)+'<br>'+esc(j.plan.evidence)+'</p>'+j.plan.shots.map((v,i)=>'<h3>第 '+(i+1)+' 镜 · '+(v.seconds||5)+' 秒 · '+esc(v.role)+'</h3><p>'+esc(v.action)+'<br>'+esc(v.line||[v.line1,v.line2].join(' '))+'</p>').join(''):'')+
+  (j.receipts.length?'<h3>生成回执</h3><p>'+j.receipts.map(x=>esc(x.id)+' · '+x.seconds+' 秒'+(x.videoId?'<br>视频编号 '+esc(x.videoId):'')+(x.raw?'<br>原片 SHA-256 '+esc(x.raw):'')).join('<br>')+'</p>':'')+
   (j.result?'<h3>成片核验</h3><p>720 × 1280 · '+j.result.frames+' 帧 · H.264 / AAC<br>SHA-256 '+esc(j.result.sha)+'</p>':'');
+ if(j.code){
+  const events=(j.events||[]).map(e=>date(e.at)+' '+esc(e.name)).join('<br>');
+  const checks=Object.values(j.reviews||{}).map(z=>'第 '+z.n+' 镜 · '+(z.ok?'通过':'需修正')+' · '+esc(z.note)).join('<br>');
+  const seen=j.observed||{};
+  const timing=j.started?'<br>入队耗时 '+((j.submitted-j.started)/1000).toFixed(1)+' 秒'+(j.result?' · 归档耗时 '+(j.result.renderMs/1000).toFixed(1)+' 秒':'')+(seen.canplay?'<br>从服务端开始到浏览器可播 '+((seen.canplay-j.started)/1000).toFixed(1)+' 秒':''):'';
+  $('detailContent').insertAdjacentHTML('beforeend','<h3>制作记录</h3><p>'+events+timing+'</p>'+(checks?'<h3>逐镜质检</h3><p>'+checks+'</p>':'')+(j.result?'<p>'+esc(j.result.quality.notes)+'<br>'+(seen.played?'已播放':'待播放')+' · '+(seen.verified?'下载摘要一致':'待验证下载')+'</p>':''))
+ }
  $('detail').showModal()
 }
 $('detail').onclose=()=>$('detailContent').innerHTML='';
@@ -271,7 +330,7 @@ $('items').onclick=async e=>{
  if(a==='details')return details(j);
  if(a==='copy'||a==='open')return restore(j,a==='copy');
  if(a==='delete'&&!await confirmChoice('删除草稿','删除此条记录，已上传的临时素材按原期限清理。','删除'))return;
- if(a==='pause'&&!await confirmChoice('暂停后续制作','已提交给平台的片段仍可能完成并计费。下个制作步骤将暂停。','暂停'))return;
+ if(a==='pause'&&!await confirmChoice('暂停后续制作','已委派的镜头仍可能完成。下个制作步骤将暂停。','暂停'))return;
  b.disabled=true;try{await api('orders/'+j.id+'/'+a,{});await loadOrders()}catch(e){toast(e.message)}finally{b.disabled=false}
 };
 $('syncNow').onclick=showLogin;
